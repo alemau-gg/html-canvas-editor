@@ -67,17 +67,88 @@ async function start() {
     try {
       const html = typeof req.body?.html === "string" ? req.body.html : "";
       const pptx = typeof req.body?.pptxBase64 === "string" ? req.body.pptxBase64 : "";
+      const title = typeof req.body?.title === "string" ? req.body.title : undefined;
+      const mode = req.body?.mode === "slide" || req.body?.mode === "free" ? req.body.mode : undefined;
       const deck = pptx
-        ? await deckStore.createFromPptx(new Uint8Array(Buffer.from(pptx, "base64")), "user", typeof req.body?.title === "string" ? req.body.title : undefined)
+        ? await deckStore.createFromPptx(new Uint8Array(Buffer.from(pptx, "base64")), "user", title, { title, mode })
         : html.trim()
-          ? deckStore.createFromHtml(html, "user")
+          ? deckStore.createFromHtml(html, "user", { title, mode })
           : req.body?.sample
             ? deckStore.createSample()
-            : deckStore.createBlank(typeof req.body?.title === "string" ? req.body.title : undefined);
+            : deckStore.createBlank(title, mode);
       res.json(deck);
     } catch (error) {
       res.status(400).json({ error: error instanceof Error ? error.message : "Invalid deck" });
     }
+  });
+
+  // Live Server-Sent Events stream for a specific deckId so an open canvas UI
+  // immediately reflects agent updates made via `update_canvas` or `open_slide_canvas`.
+  app.get("/api/decks/:id/events", (req, res) => {
+    const id = String(req.params.id);
+    res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+    res.setHeader("Cache-Control", "no-cache, no-transform");
+    res.setHeader("Connection", "keep-alive");
+    res.setHeader("X-Accel-Buffering", "no");
+    res.flushHeaders?.();
+
+    const writeEvent = (payload: Record<string, unknown>) => {
+      try {
+        res.write(`data: ${JSON.stringify(payload)}\n\n`);
+      } catch {
+        // stream closed
+      }
+    };
+
+    const initial = deckStore.get(id);
+    if (initial) {
+      writeEvent({
+        deckId: initial.id,
+        revision: initial.revision ?? 1,
+        updatedAt: initial.updatedAt,
+        source: initial.source,
+        mode: initial.mode ?? "free",
+        title: initial.title,
+      });
+    } else {
+      writeEvent({
+        deckId: id,
+        revision: 0,
+        updatedAt: "",
+        source: "user",
+      });
+    }
+
+    const unsubscribe = deckStore.subscribe(id, (deck) => {
+      writeEvent({
+        deckId: deck.id,
+        revision: deck.revision ?? 1,
+        updatedAt: deck.updatedAt,
+        source: deck.source,
+        mode: deck.mode ?? "free",
+        title: deck.title,
+        deck,
+      });
+    });
+
+    const heartbeat = setInterval(() => {
+      try {
+        res.write(": heartbeat\n\n");
+      } catch {
+        // stream closed
+      }
+    }, 20_000);
+
+    let closed = false;
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
+      clearInterval(heartbeat);
+      unsubscribe();
+    };
+
+    req.on("close", cleanup);
+    res.on("close", cleanup);
   });
 
   app.get("/api/decks/:id", (req, res) => {
@@ -91,7 +162,7 @@ async function start() {
 
   app.put("/api/decks/:id", (req, res) => {
     try {
-      res.json(deckStore.save({ ...req.body, id: String(req.params.id) }));
+      res.json(deckStore.save({ ...req.body, id: String(req.params.id) }, "user"));
     } catch (error) {
       res.status(400).json({ error: error instanceof Error ? error.message : "Invalid deck" });
     }

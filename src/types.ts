@@ -86,6 +86,8 @@ export type Deck = {
   height: number;
   /** `free` (default) allows unboxed, arbitrary HTML sizing and overflow; `slide` clips to slide bounds. */
   mode?: CanvasMode;
+  /** Monotonically increasing revision number, incremented on each create or save. */
+  revision?: number;
   slides: Slide[];
   source: DeckSource;
   updatedAt: string;
