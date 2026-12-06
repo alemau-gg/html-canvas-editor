@@ -79,6 +79,12 @@ export class SlideEditor {
   onPresentStart: (() => void) | null = null;
   onPresentEnd: (() => void) | null = null;
 
+  /** Left layers drawer visibility (hidden by default for a clean canvas). */
+  layersOpen = false;
+  /** Right inspector panel visibility (open by default). */
+  propsOpen = true;
+  /** Expanded accordion section ids in the right inspector (closed by default). */
+  private openSections = new Set<string>();
   private history: Deck[] = [];
   private future: Deck[] = [];
   /** Deck as of the last commit. Mutations happen in place on `deck`, so this
@@ -316,6 +322,51 @@ export class SlideEditor {
       this.commit(this.deck.mode === "slide" ? "Slide view" : "Page view");
       this.fit();
     });
+    this.root.querySelector("#add-text-btn")?.addEventListener("click", () => this.quickInsert("text"));
+    this.root.querySelector("#add-box-btn")?.addEventListener("click", () => this.quickInsert("container"));
+    this.root.querySelector("#add-image-btn")?.addEventListener("click", () => this.quickInsert("image"));
+
+    this.root.querySelector("#layers-toggle-btn")?.addEventListener("click", () => {
+      this.layersOpen = !this.layersOpen;
+      if (this.layersOpen && this.root.dataset.rail === "hidden") {
+        this.root.dataset.rail = "compact";
+      }
+      this.syncPanelsState();
+      this.refit();
+    });
+    this.root.querySelector("#inspector-toggle-btn")?.addEventListener("click", () => {
+      this.propsOpen = !this.propsOpen;
+      if (this.propsOpen && this.root.dataset.props === "hidden") {
+        this.root.dataset.props = "compact";
+      }
+      this.syncPanelsState();
+      this.refit();
+    });
+
+    const exportMenu = this.root.querySelector<HTMLDetailsElement>("#export-menu");
+    if (exportMenu) {
+      exportMenu.querySelectorAll<HTMLElement>(".menu-item").forEach((item) => {
+        item.addEventListener("click", () => {
+          exportMenu.open = false;
+        });
+      });
+      window.addEventListener("pointerdown", (event) => {
+        if (exportMenu.open && !exportMenu.contains(event.target as Node)) {
+          exportMenu.open = false;
+        }
+      });
+    }
+
+    const importFile = this.root.querySelector<HTMLInputElement>("#import-file");
+    this.root.querySelector("#import-btn")?.addEventListener("click", () => {
+      importFile?.click();
+    });
+    importFile?.addEventListener("change", () => {
+      const file = importFile.files?.[0];
+      importFile.value = "";
+      if (file) void this.importUserFile(file);
+    });
+
     this.el("add-slide").addEventListener("click", () => this.addSlide());
     this.bindFilmstrip();
     this.el("delete-btn").addEventListener("click", () => this.removeSelected());
@@ -1150,6 +1201,31 @@ export class SlideEditor {
       this.render();
       return;
     }
+    if (!meta && !event.altKey) {
+      const k = event.key.toLowerCase();
+      if (k === "t") {
+        event.preventDefault();
+        this.quickInsert("text");
+        return;
+      }
+      if (k === "f" || k === "r") {
+        event.preventDefault();
+        this.quickInsert("container");
+        return;
+      }
+      if (k === "i") {
+        event.preventDefault();
+        this.quickInsert("image");
+        return;
+      }
+      if (k === "l") {
+        event.preventDefault();
+        this.layersOpen = !this.layersOpen;
+        this.syncPanelsState();
+        this.refit();
+        return;
+      }
+    }
     if (!this.selectedIds.length) return;
     const step = event.shiftKey ? 10 : 1;
     const delta: Record<string, [number, number]> = {
@@ -1246,8 +1322,60 @@ export class SlideEditor {
     this.selectedIds = this.selectedIds.filter((id) => ids.has(id));
   }
 
+  /** Insert an item near the center of the current page with a gentle cascade offset. */
+  private quickInsert(type: Exclude<Tool, "select">) {
+    const size = this.size();
+    const count = this.current().components.length;
+    const offset = (count % 6) * 24;
+    const cx = Math.round(size.width / 2 + offset);
+    const cy = Math.round(size.height / 2 + offset);
+    this.placeComponent(type, cx, cy, true);
+  }
+
+  /** Import an HTML document or image file from disk. */
+  private async importUserFile(file: File) {
+    if (file.type.startsWith("image/")) {
+      const size = this.size();
+      const created = this.placeComponent("image", size.width / 2, size.height / 2, false);
+      this.pendingImageId = created.id;
+      await this.assignImage(file);
+      return;
+    }
+    try {
+      this.status = "Importing file…";
+      this.renderStatus();
+      const htmlText = await file.text();
+      const flattened = await flattenHtmlDocument(htmlText);
+      flattened.id = this.deck.id;
+      flattened.title = file.name.replace(/\.(html?|htm)$/i, "") || flattened.title;
+      this.setDeck(flattened, "Imported file");
+      this.onChange?.(this.committed);
+      this.fit();
+    } catch (error) {
+      this.status = error instanceof Error ? error.message : "Could not import file";
+      this.renderStatus();
+    }
+  }
+
+  private syncPanelsState() {
+    this.root.dataset.layersOpen = String(this.layersOpen);
+    this.root.dataset.propsOpen = String(this.propsOpen);
+    const layersBtn = this.root.querySelector<HTMLButtonElement>("#layers-toggle-btn");
+    if (layersBtn) layersBtn.setAttribute("aria-pressed", String(this.layersOpen));
+    const propsBtn = this.root.querySelector<HTMLButtonElement>("#inspector-toggle-btn");
+    if (propsBtn) propsBtn.setAttribute("aria-pressed", String(this.propsOpen));
+    const showFilmstrip = this.deck.mode === "slide" || this.deck.slides.length > 1;
+    const prevFilmstrip = this.root.dataset.filmstrip;
+    this.root.dataset.filmstrip = String(showFilmstrip);
+    this.root.dataset.canvasMode = this.deck.mode ?? "free";
+    if (prevFilmstrip !== undefined && prevFilmstrip !== String(showFilmstrip)) {
+      this.refit();
+    }
+  }
+
   render() {
     this.el<HTMLElement>("deck-title").textContent = this.deck.title;
+    this.syncPanelsState();
     this.renderTools();
     this.applyTransform();
     this.renderSlide();
@@ -1266,9 +1394,9 @@ export class SlideEditor {
   }
 
   private renderStatus() {
-    const modeLabel = this.deck.mode === "slide" ? "Slide view" : "Page view";
-    this.el("status").textContent =
-      `${this.status} · ${Math.round(this.zoom * 100)}% · ${modeLabel} · ${this.slideIndex + 1}/${this.deck.slides.length}`;
+    const pagesSuffix =
+      this.deck.slides.length > 1 ? ` · ${this.slideIndex + 1}/${this.deck.slides.length}` : "";
+    this.el("status").textContent = `${this.status}${pagesSuffix}`;
     const fitBtn = this.root.querySelector<HTMLButtonElement>("#fit-btn");
     if (fitBtn) fitBtn.textContent = `${Math.round(this.zoom * 100)}%`;
     const undoBtn = this.root.querySelector<HTMLButtonElement>("#undo-btn");
@@ -1279,7 +1407,9 @@ export class SlideEditor {
     if (modeBtn) {
       const m = this.deck.mode ?? "free";
       modeBtn.dataset.mode = m;
-      modeBtn.textContent = m === "slide" ? "Slide view" : "Page view";
+      const labelNode = modeBtn.querySelector<HTMLElement>("#mode-btn-label");
+      if (labelNode) labelNode.textContent = m === "slide" ? "Slide" : "Page";
+      else modeBtn.textContent = m === "slide" ? "Slide" : "Page";
     }
   }
 
@@ -1350,24 +1480,56 @@ export class SlideEditor {
     const layers = this.el("layers");
     layers.replaceChildren();
     for (const component of [...this.current().components].reverse()) {
-      const button = document.createElement("button");
-      button.type = "button";
-      button.className = "layer";
-      button.dataset.id = component.id;
-      button.dataset.active = String(this.isSelected(component.id));
-      button.dataset.hovered = String(this.hoveredId === component.id);
+      const row = document.createElement("div");
+      row.className = "layer";
+      row.setAttribute("role", "button");
+      row.tabIndex = 0;
+      row.dataset.id = component.id;
+      row.dataset.active = String(this.isSelected(component.id));
+      row.dataset.hovered = String(this.hoveredId === component.id);
       const anim = component.animation;
       const badge = anim
         ? `<i class="anim-badge" title="${escape(describeAnimation(anim))}">${anim.step ? `▶${anim.step}` : "▶"}</i>`
         : "";
       const friendlyType = TYPE_LABELS[component.type] ?? "Item";
-      button.innerHTML = `<small>${friendlyType}</small><span>${escape(component.name)}</span>${badge}`;
-      button.addEventListener("pointerenter", () => this.setHovered(component.id));
-      button.addEventListener("pointerleave", () => {
+      const iconSvg = TYPE_ICONS[component.type] ?? TYPE_ICONS.container;
+      const displayName = component.name || friendlyType;
+
+      row.innerHTML = `
+        <span class="layer-icon" title="${escape(friendlyType)}">${iconSvg}</span>
+        <span class="layer-label">${escape(displayName)}</span>
+        ${badge}
+        <span class="layer-row-actions">
+          <button class="layer-act" type="button" data-layer-act="up" title="Bring forward" aria-label="Bring forward">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m18 15-6-6-6 6" /></svg>
+          </button>
+          <button class="layer-act" type="button" data-layer-act="down" title="Send backward" aria-label="Send backward">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6" /></svg>
+          </button>
+          <button class="layer-act danger" type="button" data-layer-act="del" title="Delete" aria-label="Delete">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 7h14M9 7V5h6v2M8 7l1 12h6l1-12" /></svg>
+          </button>
+        </span>
+      `;
+
+      row.addEventListener("pointerenter", () => this.setHovered(component.id));
+      row.addEventListener("pointerleave", () => {
         if (this.hoveredId === component.id) this.setHovered(null);
       });
-      button.addEventListener("click", (event) => {
-        if (event.shiftKey || event.metaKey || event.ctrlKey) {
+
+      row.querySelectorAll<HTMLButtonElement>("[data-layer-act]").forEach((actBtn) => {
+        actBtn.addEventListener("click", (event) => {
+          event.stopPropagation();
+          this.selectedId = component.id;
+          const act = actBtn.dataset.layerAct;
+          if (act === "up") this.nudgeLayer(1);
+          else if (act === "down") this.nudgeLayer(-1);
+          else if (act === "del") this.removeSelected();
+        });
+      });
+
+      const selectLayer = (additive: boolean) => {
+        if (additive) {
           this.selectedIds = this.isSelected(component.id)
             ? this.selectedIds.filter((id) => id !== component.id)
             : [...this.selectedIds, component.id];
@@ -1377,8 +1539,19 @@ export class SlideEditor {
         this.renderOverlay();
         this.renderLayers();
         this.renderProps();
+      };
+
+      row.addEventListener("click", (event) => {
+        selectLayer(event.shiftKey || event.metaKey || event.ctrlKey);
       });
-      layers.append(button);
+      row.addEventListener("keydown", (event) => {
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
+          selectLayer(event.shiftKey || event.metaKey || event.ctrlKey);
+        }
+      });
+
+      layers.append(row);
     }
   }
 
@@ -1494,6 +1667,33 @@ export class SlideEditor {
     });
   }
 
+  /** Render a collapsible accordion section that starts closed by default and remembers state. */
+  private accordionHtml(id: string, title: string, iconSvg: string, bodyHtml: string): string {
+    const openAttr = this.openSections.has(id) ? " open" : "";
+    return `
+      <details class="prop-accordion" data-section="${id}"${openAttr}>
+        <summary>
+          <span class="acc-title">${iconSvg}<span>${title}</span></span>
+          <svg class="acc-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6" /></svg>
+        </summary>
+        <div class="acc-body">${bodyHtml}</div>
+      </details>
+    `;
+  }
+
+  private bindAccordions() {
+    this.el("props")
+      .querySelectorAll<HTMLDetailsElement>("details.prop-accordion[data-section]")
+      .forEach((details) => {
+        details.addEventListener("toggle", () => {
+          const sec = details.dataset.section;
+          if (!sec) return;
+          if (details.open) this.openSections.add(sec);
+          else this.openSections.delete(sec);
+        });
+      });
+  }
+
   private renderProps() {
     const props = this.el("props");
     const selected = this.selected();
@@ -1514,54 +1714,112 @@ export class SlideEditor {
       const last = this.slideIndex === this.deck.slides.length - 1;
       const only = this.deck.slides.length <= 1;
       const activePreset = PAGE_SIZE_PRESETS.find((p) => p.width === size.width && p.height === size.height)?.id ?? "";
+      const pageHeading =
+        this.deck.slides.length > 1
+          ? `${mode === "slide" ? "Slide" : "Page"} ${this.slideIndex + 1} of ${this.deck.slides.length}`
+          : mode === "slide"
+            ? "Slide canvas"
+            : "Page canvas";
 
       props.innerHTML = `
-        <h2>${mode === "slide" ? "Slide" : "Page"} ${this.slideIndex + 1} of ${this.deck.slides.length}</h2>
-        <div class="field">
-          <label>Canvas view</label>
-          <div class="btn-group">
-            <button class="btn sm" type="button" data-view-mode="free" data-active="${mode === "free"}" title="Scales smoothly and never cuts off content">Page view</button>
-            <button class="btn sm" type="button" data-view-mode="slide" data-active="${mode === "slide"}" title="Frames content inside the slide border">Slide view</button>
+        <div class="essentials-card">
+          <div class="essentials-head">
+            <div class="essentials-title">
+              <span class="essentials-icon">${SECTION_ICONS.page}</span>
+              <strong>${escape(pageHeading)}</strong>
+            </div>
+            <div class="quick-actions">
+              <button class="quick-icon-btn" id="page-quick-fit" type="button" title="Fit to window" aria-label="Fit to window">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7" /></svg>
+              </button>
+              <button class="quick-icon-btn" id="page-quick-add" type="button" title="Add new page" aria-label="Add new page">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg>
+              </button>
+            </div>
           </div>
-          <p class="hint">${mode === "free" ? "Open canvas: nothing is boxed in or cut off." : "Slide frame: content is framed to the slide edges."}</p>
-        </div>
-        <div class="field">
-          <label>Page layout</label>
-          <div class="btn-group">
-            ${PAGE_SIZE_PRESETS.map(
-              (preset) =>
-                `<button class="btn sm" type="button" data-page-preset="${preset.id}" data-active="${activePreset === preset.id}">${preset.label}</button>`,
-            ).join("")}
-            <button class="btn sm" type="button" id="page-fit-content" title="Adjust page size to fit all items">Fit to content</button>
+          <div class="field">
+            <label>Canvas view</label>
+            <div class="preset-grid-2">
+              <button type="button" data-view-mode="free" data-active="${mode === "free"}" title="Scales smoothly and never cuts off content">Page view</button>
+              <button type="button" data-view-mode="slide" data-active="${mode === "slide"}" title="Frames content inside a slide border">Slide view</button>
+            </div>
           </div>
+          ${colorControlHtml({
+            id: "slide-bg",
+            label: "Background",
+            value: slide.background,
+            swatches,
+            allowNone: false,
+          })}
         </div>
-        <div class="field"><label>Page name</label><input id="slide-name" value="${escape(slide.name)}" /></div>
-        ${colorControlHtml({
-          id: "slide-bg",
-          label: "Background",
-          value: slide.background,
-          swatches,
-          allowNone: false,
-        })}
-        <div class="prop-row slide-actions">
-          <button class="btn icon" id="slide-left" type="button" title="Move slide earlier" aria-label="Move slide earlier" ${first ? "disabled" : ""}>
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 12H5M11 6l-6 6 6 6" /></svg>
-          </button>
-          <button class="btn icon" id="slide-right" type="button" title="Move slide later" aria-label="Move slide later" ${last ? "disabled" : ""}>
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6" /></svg>
-          </button>
-          <button class="btn" id="slide-delete" type="button" ${only ? "disabled" : ""}>Delete slide</button>
-        </div>
-        <div class="field"><label>Title</label><input id="deck-name" value="${escape(this.deck.title)}" /></div>
-        ${
-          animated
-            ? `<h2 class="props-sub">Animation</h2>
-        <p class="hint">${animated} animated ${animated === 1 ? "item" : "items"} on this page.</p>
-        <button class="btn wide" id="slide-anim-clear" type="button">Remove all animations</button>`
-            : ""
-        }
-        <p class="empty-props">Click any item to edit its text, colors, font, or style. Double-click text to type right on the page. Hold Alt/Option and click to cycle through overlapping items.</p>
+
+        ${this.accordionHtml(
+          "page-layout",
+          "Page Layout & Size",
+          SECTION_ICONS.layout,
+          `
+            <div class="field">
+              <label>Page shape</label>
+              <div class="preset-grid-2">
+                ${PAGE_SIZE_PRESETS.map(
+                  (preset) =>
+                    `<button type="button" data-page-preset="${preset.id}" data-active="${activePreset === preset.id}">${preset.label}</button>`,
+                ).join("")}
+              </div>
+            </div>
+            <button class="btn wide" type="button" id="page-fit-content" title="Adjust page size to fit all items">Fit page to content</button>
+            <div class="field"><label>Page name</label><input id="slide-name" value="${escape(slide.name)}" /></div>
+            <div class="field"><label>Document title</label><input id="deck-name" value="${escape(this.deck.title)}" /></div>
+            <div class="prop-row slide-actions">
+              <button class="btn icon" id="slide-left" type="button" title="Move page earlier" aria-label="Move page earlier" ${first ? "disabled" : ""}>
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 12H5M11 6l-6 6 6 6" /></svg>
+              </button>
+              <button class="btn icon" id="slide-right" type="button" title="Move page later" aria-label="Move page later" ${last ? "disabled" : ""}>
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6" /></svg>
+              </button>
+              <button class="btn" id="slide-delete" type="button" ${only ? "disabled" : ""}>Delete page</button>
+            </div>
+            ${
+              animated
+                ? `<button class="btn wide" id="slide-anim-clear" type="button">Remove all animations (${animated})</button>`
+                : ""
+            }
+          `,
+        )}
+
+        ${this.accordionHtml(
+          "page-insert",
+          "Add to Page",
+          SECTION_ICONS.add,
+          `
+            <div class="preset-grid-2">
+              <button type="button" data-quick-add="text">+ Text</button>
+              <button type="button" data-quick-add="container">+ Box</button>
+              <button type="button" data-quick-add="image">+ Image</button>
+              <button type="button" data-quick-add="input">+ Fill-in box</button>
+            </div>
+            <button class="btn wide" type="button" id="page-add-slide">+ Add blank page</button>
+          `,
+        )}
+
+        <p class="empty-props">Click any item on the page to edit it, or double-click text to type directly.</p>
       `;
+
+      this.bindAccordions();
+
+      props.querySelector("#page-quick-fit")?.addEventListener("click", () => {
+        this.userZoomed = false;
+        this.fit();
+      });
+      props.querySelector("#page-quick-add")?.addEventListener("click", () => this.addSlide());
+      props.querySelector("#page-add-slide")?.addEventListener("click", () => this.addSlide());
+
+      props.querySelectorAll<HTMLButtonElement>("[data-quick-add]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const type = btn.dataset.quickAdd as Exclude<Tool, "select">;
+          if (type) this.quickInsert(type);
+        });
+      });
 
       props.querySelectorAll<HTMLButtonElement>("[data-view-mode]").forEach((btn) => {
         btn.addEventListener("click", () => {
@@ -1645,55 +1903,140 @@ export class SlideEditor {
       const anyTextual = group.some((c) => isTextual(c));
       const firstTextColor = group.find((c) => isTextual(c))?.color ?? "#111827";
       const firstBg = group[0]?.background ?? "transparent";
+      const textHex = cssColorToHex(firstTextColor);
+      const bgNone = isTransparent(firstBg);
+      const bgHex = bgNone ? "#ffffff" : cssColorToHex(firstBg);
 
       props.innerHTML = `
-        <h2>${group.length} items selected</h2>
-        <div class="prop-row">
-          <button class="btn" id="group-dup" type="button">Duplicate</button>
-          <button class="btn" id="group-del" type="button">Delete</button>
-        </div>
-        <div class="field">
-          <label>Order on page</label>
-          <div class="btn-group">
-            <button class="btn sm" id="group-to-back" type="button">To back</button>
-            <button class="btn sm" id="group-backward" type="button">Backward</button>
-            <button class="btn sm" id="group-forward" type="button">Forward</button>
-            <button class="btn sm" id="group-to-front" type="button">To front</button>
+        <div class="essentials-card">
+          <div class="essentials-head">
+            <div class="essentials-title">
+              <span class="essentials-icon">${SECTION_ICONS.layers}</span>
+              <strong>${group.length} items selected</strong>
+            </div>
+            <div class="quick-actions">
+              <button class="quick-icon-btn" id="group-forward" type="button" title="Bring forward" aria-label="Bring forward">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M6 11l6-6 6 6" /></svg>
+              </button>
+              <button class="quick-icon-btn" id="group-backward" type="button" title="Send backward" aria-label="Send backward">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M6 13l6 6 6-6" /></svg>
+              </button>
+              <button class="quick-icon-btn" id="group-dup" type="button" title="Duplicate" aria-label="Duplicate">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="11" height="11" rx="2" /><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" /></svg>
+              </button>
+              <button class="quick-icon-btn danger" id="group-del" type="button" title="Delete" aria-label="Delete">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M5 7h14M9 7V5h6v2M8 7l1 12h6l1-12" /></svg>
+              </button>
+            </div>
+          </div>
+          <div class="quick-bar">
+            ${
+              anyTextual
+                ? `<label class="quick-color-chip" title="Text color">
+                    <span class="quick-color-dot" style="background:${textHex}"></span>
+                    <span>Text</span>
+                    <input id="group-quick-color" type="color" value="${textHex}" />
+                  </label>`
+                : ""
+            }
+            <label class="quick-color-chip" title="Fill color">
+              <span class="quick-color-dot ${bgNone ? "none" : ""}" ${bgNone ? "" : `style="background:${bgHex}"`}></span>
+              <span>Fill</span>
+              <input id="group-quick-bg" type="color" value="${bgHex}" />
+            </label>
           </div>
         </div>
-        ${
-          anyTextual
-            ? colorControlHtml({
-                id: "group-color",
-                label: "Text color",
-                value: firstTextColor,
-                swatches,
-                allowNone: false,
-              })
-            : ""
-        }
-        ${colorControlHtml({
-          id: "group-bg",
-          label: "Background",
-          value: firstBg,
-          swatches,
-          allowNone: true,
-        })}
-        <h2 class="props-sub">Position</h2>
-        <div class="xywh">
-          ${numField("Left", "group-x", bounds.x)}
-          ${numField("Top", "group-y", bounds.y)}
-        </div>
-        <h2 class="props-sub">Animation</h2>
-        <button class="btn wide" id="group-steps" type="button">Appear one by one</button>
-        ${group.some((c) => c.animation) ? `<button class="btn wide" id="group-anim-clear" type="button">Remove animations</button>` : ""}
-        <p class="hint">One click each, top to bottom and left to right. Text inside a selected card appears with it.</p>
+
+        ${this.accordionHtml(
+          "group-colors",
+          "Colors & Background",
+          SECTION_ICONS.colors,
+          `
+            ${
+              anyTextual
+                ? colorControlHtml({
+                    id: "group-color",
+                    label: "Text color",
+                    value: firstTextColor,
+                    swatches,
+                    allowNone: false,
+                  })
+                : ""
+            }
+            ${colorControlHtml({
+              id: "group-bg",
+              label: "Background",
+              value: firstBg,
+              swatches,
+              allowNone: true,
+            })}
+          `,
+        )}
+
+        ${this.accordionHtml(
+          "group-layout",
+          "Order & Position",
+          SECTION_ICONS.layout,
+          `
+            <div class="field">
+              <label>Order on page</label>
+              <div class="preset-grid-2">
+                <button id="group-to-back" type="button">To back</button>
+                <button id="group-backward-2" type="button">Backward</button>
+                <button id="group-forward-2" type="button">Forward</button>
+                <button id="group-to-front" type="button">To front</button>
+              </div>
+            </div>
+            <div class="xywh">
+              ${numField("Left", "group-x", bounds.x)}
+              ${numField("Top", "group-y", bounds.y)}
+            </div>
+          `,
+        )}
+
+        ${this.accordionHtml(
+          "group-anim",
+          "Entrance Animation",
+          SECTION_ICONS.sparkle,
+          `
+            <button class="btn wide" id="group-steps" type="button">Appear one by one</button>
+            ${group.some((c) => c.animation) ? `<button class="btn wide" id="group-anim-clear" type="button">Remove animations</button>` : ""}
+            <p class="hint">One click each, top to bottom and left to right.</p>
+          `,
+        )}
       `;
+
+      this.bindAccordions();
 
       props.querySelector("#group-to-back")?.addEventListener("click", () => this.moveLayerToEdge(false));
       props.querySelector("#group-backward")?.addEventListener("click", () => this.nudgeLayer(-1));
+      props.querySelector("#group-backward-2")?.addEventListener("click", () => this.nudgeLayer(-1));
       props.querySelector("#group-forward")?.addEventListener("click", () => this.nudgeLayer(1));
+      props.querySelector("#group-forward-2")?.addEventListener("click", () => this.nudgeLayer(1));
       props.querySelector("#group-to-front")?.addEventListener("click", () => this.moveLayerToEdge(true));
+
+      const quickColor = props.querySelector<HTMLInputElement>("#group-quick-color");
+      quickColor?.addEventListener("input", () => {
+        for (const c of this.current().components) {
+          if (this.isSelected(c.id) && isTextual(c)) c.color = quickColor.value;
+        }
+        this.renderSlide();
+      });
+      quickColor?.addEventListener("change", () => {
+        this.mutateAll((c) => (isTextual(c) ? { color: quickColor.value } : {}), "Text color");
+      });
+
+      const quickBg = props.querySelector<HTMLInputElement>("#group-quick-bg");
+      quickBg?.addEventListener("input", () => {
+        for (const c of this.current().components) {
+          if (this.isSelected(c.id)) c.background = quickBg.value;
+        }
+        this.renderSlide();
+      });
+      quickBg?.addEventListener("change", () => {
+        this.mutateAll(() => ({ background: quickBg.value }), "Background");
+      });
+
       if (anyTextual) {
         this.bindColorControl({
           id: "group-color",
@@ -1761,277 +2104,415 @@ export class SlideEditor {
     const currentMargin = Math.round(selected.margin ?? 0);
     const currentLh = selected.lineHeight ?? 1.25;
     const currentLs = Math.round(selected.letterSpacing ?? 0);
+    const currentSize = Math.round(selected.fontSize ?? 32);
+    const textHex = cssColorToHex(selected.color ?? "#111827");
+    const bgNone = isTransparent(selected.background);
+    const bgHex = bgNone ? "#ffffff" : cssColorToHex(selected.background ?? "#ffffff");
+    const typeIcon = TYPE_ICONS[selected.type] ?? TYPE_ICONS.container;
+    const textual = Boolean(isTextual(selected));
 
     props.innerHTML = `
-      <h2>${escape(TYPE_LABELS[selected.type] ?? "Item")}</h2>
-      <div class="prop-row">
-        <button class="btn" id="prop-dup" type="button">Duplicate</button>
-        <button class="btn" id="prop-del" type="button">Delete</button>
-      </div>
-      ${
-        overlaps.length > 1
-          ? `
-        <div class="field">
-          <label>Items at this spot</label>
-          <div class="overlap-stack">
-            ${overlaps
-              .map(
-                (item) => `
-              <button class="overlap-pill" type="button" data-overlap-id="${escape(item.id)}" data-active="${item.id === selected.id}">
-                <small>${escape(TYPE_LABELS[item.type] ?? "Item")}</small>
-                <span>${escape(item.name)}</span>
-              </button>`,
-              )
-              .join("")}
+      <div class="essentials-card">
+        <div class="essentials-head">
+          <div class="essentials-title">
+            <span class="essentials-icon">${typeIcon}</span>
+            <strong>${escape(TYPE_LABELS[selected.type] ?? "Item")}</strong>
           </div>
-        </div>`
-          : ""
-      }
-      <div class="field"><label>Name</label><input id="prop-name" value="${escape(selected.name)}" /></div>
-      <div class="field">
-        <label>Order on page</label>
-        <div class="btn-group">
-          <button class="btn sm" id="prop-to-back" type="button" title="Send all the way to the back">To back</button>
-          <button class="btn sm" id="prop-backward" type="button" title="Move one step backward">Backward</button>
-          <button class="btn sm" id="prop-forward" type="button" title="Move one step forward">Forward</button>
-          <button class="btn sm" id="prop-to-front" type="button" title="Bring all the way to the front">To front</button>
+          <div class="quick-actions">
+            <button class="quick-icon-btn" id="prop-forward" type="button" title="Bring forward" aria-label="Bring forward">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M6 11l6-6 6 6" /></svg>
+            </button>
+            <button class="quick-icon-btn" id="prop-backward" type="button" title="Send backward" aria-label="Send backward">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M6 13l6 6 6-6" /></svg>
+            </button>
+            <button class="quick-icon-btn" id="prop-dup" type="button" title="Duplicate" aria-label="Duplicate">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="11" height="11" rx="2" /><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" /></svg>
+            </button>
+            <button class="quick-icon-btn danger" id="prop-del" type="button" title="Delete" aria-label="Delete">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M5 7h14M9 7V5h6v2M8 7l1 12h6l1-12" /></svg>
+            </button>
+          </div>
         </div>
+
+        <div class="quick-bar">
+          ${
+            textual
+              ? `
+            <label class="quick-color-chip" title="Text color">
+              <span class="quick-color-dot" style="background:${textHex}"></span>
+              <span>Text</span>
+              <input id="quick-text-color" type="color" value="${textHex}" />
+            </label>
+            <label class="quick-color-chip" title="Fill color">
+              <span class="quick-color-dot ${bgNone ? "none" : ""}" ${bgNone ? "" : `style="background:${bgHex}"`}></span>
+              <span>Fill</span>
+              <input id="quick-bg-color" type="color" value="${bgHex}" />
+            </label>
+            <div class="quick-stepper" title="Text size">
+              <button id="quick-size-down" type="button" aria-label="Smaller text">A−</button>
+              <span id="quick-size-val">${currentSize}</span>
+              <button id="quick-size-up" type="button" aria-label="Larger text">A+</button>
+            </div>
+            <div class="quick-toggles">
+              <button class="quick-toggle" id="quick-bold" type="button" data-active="${isBold}" title="Bold"><strong>B</strong></button>
+              <button class="quick-toggle" id="quick-italic" type="button" data-active="${isItalic}" title="Italic"><em>I</em></button>
+            </div>
+          `
+              : selected.type === "image"
+                ? `
+            <button class="btn sm" id="prop-file-quick" type="button" style="flex:1">Change picture…</button>
+            <label class="quick-color-chip" title="Backdrop color">
+              <span class="quick-color-dot ${bgNone ? "none" : ""}" ${bgNone ? "" : `style="background:${bgHex}"`}></span>
+              <span>Fill</span>
+              <input id="quick-bg-color" type="color" value="${bgHex}" />
+            </label>
+          `
+                : `
+            <label class="quick-color-chip" title="Fill color">
+              <span class="quick-color-dot ${bgNone ? "none" : ""}" ${bgNone ? "" : `style="background:${bgHex}"`}></span>
+              <span>Fill</span>
+              <input id="quick-bg-color" type="color" value="${bgHex}" />
+            </label>
+            ${
+              !bgNone
+                ? `<button class="quick-toggle" id="quick-bg-clear" type="button" title="Remove fill" style="width:auto;padding:0 7px;font-size:11px">No fill</button>`
+                : ""
+            }
+          `
+          }
+        </div>
+
+        ${
+          overlaps.length > 1
+            ? `
+          <div class="field">
+            <label>Items at this spot</label>
+            <div class="overlap-stack">
+              ${overlaps
+                .map(
+                  (item) => `
+                <button class="overlap-pill" type="button" data-overlap-id="${escape(item.id)}" data-active="${item.id === selected.id}">
+                  <small>${escape(TYPE_LABELS[item.type] ?? "Item")}</small>
+                  <span>${escape(item.name)}</span>
+                </button>`,
+                )
+                .join("")}
+            </div>
+          </div>`
+            : ""
+        }
       </div>
 
       ${
-        isTextual(selected)
-          ? `
-        <h2 class="props-sub">Text &amp; Font</h2>
-        ${
-          selected.type === "input"
-            ? `<p class="hint">Can be typed into while presenting. What you type is saved with the page.</p>
-        <div class="field"><label>Hint text</label><input id="prop-placeholder" value="${escape(selected.placeholder ?? "")}" placeholder="Shown when empty…" /></div>`
-            : ""
-        }
-        <div class="field"><label>${selected.type === "input" ? "Text value" : "Text"}</label><textarea id="prop-text">${escape(selected.text ?? "")}</textarea></div>
-        <div class="field">
-          <label>Font</label>
-          <select id="prop-font">
-            ${
-              hasCustomFont
-                ? `<option value="${escape(currentFont)}" selected>${escape(friendlyFontName(currentFont))}</option>`
-                : ""
-            }
-            ${FONT_OPTIONS.map(
-              (option) =>
-                `<option value="${escape(option.value)}" ${currentFont === option.value ? "selected" : ""}>${option.label}</option>`,
-            ).join("")}
-          </select>
-        </div>
-        <div class="field">
-          <label>Text size</label>
-          <div class="range-row">
-            <input id="prop-size-range" type="range" min="12" max="140" step="1" value="${Math.round(selected.fontSize ?? 32)}" />
-            <input id="prop-size" type="number" min="8" max="240" value="${Math.round(selected.fontSize ?? 32)}" />
-          </div>
-          <div class="btn-group">
-            ${TEXT_SIZE_PRESETS.map(
-              (preset) =>
-                `<button class="btn sm" type="button" data-font-size="${preset.size}" data-active="${Math.round(selected.fontSize ?? 32) === preset.size}">${preset.label}</button>`,
-            ).join("")}
-          </div>
-        </div>
-        <div class="field">
-          <label>Style</label>
-          <div class="btn-group">
-            <button class="btn sm" id="style-bold" type="button" data-active="${isBold}" title="Bold"><strong>B</strong></button>
-            <button class="btn sm" id="style-italic" type="button" data-active="${isItalic}" title="Italic"><em>I</em></button>
-            <button class="btn sm" id="style-underline" type="button" data-active="${isUnderlined}" title="Underline"><u>U</u></button>
-            <button class="btn sm" id="style-strike" type="button" data-active="${isStruck}" title="Strikethrough"><s>S</s></button>
-          </div>
-        </div>
-        <div class="field">
-          <label>Thickness</label>
-          <select id="prop-weight">
-            ${FONT_WEIGHT_OPTIONS.map(
-              (option) =>
-                `<option value="${option.value}" ${(selected.fontWeight ?? 400) === option.value ? "selected" : ""}>${option.label}</option>`,
-            ).join("")}
-          </select>
-        </div>
-        <div class="field">
-          <label>Alignment</label>
-          <div class="btn-group">
-            ${TEXT_ALIGN_OPTIONS.map(
-              (option) =>
-                `<button class="btn sm" type="button" data-align="${option.value}" data-active="${(selected.textAlign ?? "left") === option.value}">${option.label}</button>`,
-            ).join("")}
-          </div>
-        </div>
-        <div class="field">
-          <label>Line spacing</label>
-          <div class="btn-group">
-            ${LINE_SPACING_PRESETS.map(
-              (preset) =>
-                `<button class="btn sm" type="button" data-lh="${preset.value}" data-active="${Math.abs(currentLh - preset.value) < 0.08}">${preset.label}</button>`,
-            ).join("")}
-          </div>
-        </div>
-        <div class="field">
-          <label>Letter spacing</label>
-          <div class="btn-group">
-            ${LETTER_SPACING_PRESETS.map(
-              (preset) =>
-                `<button class="btn sm" type="button" data-ls="${preset.value}" data-active="${currentLs === preset.value}">${preset.label}</button>`,
-            ).join("")}
-          </div>
-        </div>
-        ${colorControlHtml({
-          id: "prop-color",
-          label: "Text color",
-          value: selected.color ?? "#111827",
-          swatches,
-          allowNone: false,
-        })}
-        `
+        textual
+          ? this.accordionHtml(
+              "text",
+              "Text & Font",
+              SECTION_ICONS.text,
+              `
+                ${
+                  selected.type === "input"
+                    ? `<p class="hint">Can be typed into while presenting.</p>
+                <div class="field"><label>Hint text</label><input id="prop-placeholder" value="${escape(selected.placeholder ?? "")}" placeholder="Shown when empty…" /></div>`
+                    : ""
+                }
+                <div class="field"><label>${selected.type === "input" ? "Text value" : "Text"}</label><textarea id="prop-text">${escape(selected.text ?? "")}</textarea></div>
+                <div class="field">
+                  <label>Font</label>
+                  <select id="prop-font">
+                    ${
+                      hasCustomFont
+                        ? `<option value="${escape(currentFont)}" selected>${escape(friendlyFontName(currentFont))}</option>`
+                        : ""
+                    }
+                    ${FONT_OPTIONS.map(
+                      (option) =>
+                        `<option value="${escape(option.value)}" ${currentFont === option.value ? "selected" : ""}>${option.label}</option>`,
+                    ).join("")}
+                  </select>
+                </div>
+                <div class="field">
+                  <label>Text size</label>
+                  <div class="range-row">
+                    <input id="prop-size-range" type="range" min="12" max="140" step="1" value="${currentSize}" />
+                    <input id="prop-size" type="number" min="8" max="240" value="${currentSize}" />
+                  </div>
+                  <div class="preset-grid-3">
+                    ${TEXT_SIZE_PRESETS.map(
+                      (preset) =>
+                        `<button type="button" data-font-size="${preset.size}" data-active="${currentSize === preset.size}">${preset.label}</button>`,
+                    ).join("")}
+                  </div>
+                </div>
+                <div class="field">
+                  <label>Style</label>
+                  <div class="preset-grid-4">
+                    <button id="style-bold" type="button" data-active="${isBold}" title="Bold"><strong>B</strong></button>
+                    <button id="style-italic" type="button" data-active="${isItalic}" title="Italic"><em>I</em></button>
+                    <button id="style-underline" type="button" data-active="${isUnderlined}" title="Underline"><u>U</u></button>
+                    <button id="style-strike" type="button" data-active="${isStruck}" title="Strikethrough"><s>S</s></button>
+                  </div>
+                </div>
+                <div class="field">
+                  <label>Thickness</label>
+                  <select id="prop-weight">
+                    ${FONT_WEIGHT_OPTIONS.map(
+                      (option) =>
+                        `<option value="${option.value}" ${(selected.fontWeight ?? 400) === option.value ? "selected" : ""}>${option.label}</option>`,
+                    ).join("")}
+                  </select>
+                </div>
+                <div class="field">
+                  <label>Alignment</label>
+                  <div class="preset-grid-4">
+                    ${TEXT_ALIGN_OPTIONS.map(
+                      (option) =>
+                        `<button type="button" data-align="${option.value}" data-active="${(selected.textAlign ?? "left") === option.value}">${option.label}</button>`,
+                    ).join("")}
+                  </div>
+                </div>
+                <div class="field">
+                  <label>Line spacing</label>
+                  <div class="preset-grid-4">
+                    ${LINE_SPACING_PRESETS.map(
+                      (preset) =>
+                        `<button type="button" data-lh="${preset.value}" data-active="${Math.abs(currentLh - preset.value) < 0.08}">${preset.label}</button>`,
+                    ).join("")}
+                  </div>
+                </div>
+                <div class="field">
+                  <label>Letter spacing</label>
+                  <div class="preset-grid-4">
+                    ${LETTER_SPACING_PRESETS.map(
+                      (preset) =>
+                        `<button type="button" data-ls="${preset.value}" data-active="${currentLs === preset.value}">${preset.label}</button>`,
+                    ).join("")}
+                  </div>
+                </div>
+              `,
+            )
           : ""
       }
 
       ${
         selected.type === "image"
-          ? `
-        <h2 class="props-sub">Picture</h2>
-        <button class="btn wide" id="prop-file" type="button">Choose picture from computer</button>
-        <div class="field"><label>Web link</label><input id="prop-src" value="${escape(selected.src && selected.src.startsWith("data:") ? "" : (selected.src ?? ""))}" placeholder="https://…" /></div>
-        <div class="field"><label>Picture fit</label>
-          <select id="prop-fit">
-            <option value="cover" ${selected.objectFit === "cover" ? "selected" : ""}>Fill area</option>
-            <option value="contain" ${selected.objectFit === "contain" ? "selected" : ""}>Show whole picture</option>
-            <option value="fill" ${selected.objectFit === "fill" ? "selected" : ""}>Stretch to fit</option>
-          </select>
-        </div>`
+          ? this.accordionHtml(
+              "picture",
+              "Picture Settings",
+              TYPE_ICONS.image,
+              `
+                <button class="btn wide" id="prop-file" type="button">Choose picture from computer</button>
+                <div class="field"><label>Web link</label><input id="prop-src" value="${escape(selected.src && selected.src.startsWith("data:") ? "" : (selected.src ?? ""))}" placeholder="https://…" /></div>
+                <div class="field"><label>Picture fit</label>
+                  <select id="prop-fit">
+                    <option value="cover" ${selected.objectFit === "cover" ? "selected" : ""}>Fill area</option>
+                    <option value="contain" ${selected.objectFit === "contain" ? "selected" : ""}>Show whole picture</option>
+                    <option value="fill" ${selected.objectFit === "fill" ? "selected" : ""}>Stretch to fit</option>
+                  </select>
+                </div>
+              `,
+            )
           : ""
       }
 
-      <h2 class="props-sub">Appearance &amp; Box</h2>
-      ${colorControlHtml({
-        id: "prop-bg",
-        label: "Background",
-        value: selected.background ?? "transparent",
-        swatches,
-        allowNone: true,
-      })}
-      <div class="field">
-        <label>Visibility (${opacityPct}%)</label>
-        <input id="prop-opacity" type="range" min="10" max="100" step="5" value="${opacityPct}" />
-      </div>
-      <div class="field">
-        <label>Corner rounding</label>
-        <div class="btn-group">
-          ${CORNER_PRESETS.map(
-            (preset) =>
-              `<button class="btn sm" type="button" data-radius="${preset.value}" data-active="${currentRadius === preset.value}">${preset.label}</button>`,
-          ).join("")}
-        </div>
-        <div class="range-row">
-          <input id="prop-radius-range" type="range" min="0" max="64" step="2" value="${Math.min(64, currentRadius)}" />
-          <input id="prop-radius" type="number" min="0" max="999" value="${currentRadius}" />
-        </div>
-      </div>
-      <div class="field">
-        <label>Outline</label>
-        <div class="btn-group">
-          ${OUTLINE_STYLE_OPTIONS.map(
-            (option) =>
-              `<button class="btn sm" type="button" data-border-style="${option.value}" data-active="${parsedBorder.style === option.value}">${option.label}</button>`,
-          ).join("")}
-        </div>
-      </div>
-      ${
-        parsedBorder.style !== "none"
-          ? `
-        <div class="field">
-          <label>Outline thickness</label>
-          <div class="btn-group">
-            ${OUTLINE_WIDTH_PRESETS.map(
-              (preset) =>
-                `<button class="btn sm" type="button" data-border-width="${preset.value}" data-active="${Math.round(parsedBorder.width || 2) === preset.value}">${preset.label}</button>`,
-            ).join("")}
-          </div>
-        </div>
-        ${colorControlHtml({
-          id: "prop-border-color",
-          label: "Outline color",
-          value: parsedBorder.color || "#d1d5db",
-          swatches,
-          allowNone: false,
-        })}
+      ${this.accordionHtml(
+        "colors",
+        "Colors & Background",
+        SECTION_ICONS.colors,
         `
-          : ""
-      }
-      <div class="field">
-        <label>Shadow</label>
-        <div class="btn-group">
-          ${SHADOW_PRESETS.map(
-            (preset) =>
-              `<button class="btn sm" type="button" data-shadow="${preset.id}" data-active="${activeShadowId === preset.id}">${preset.label}</button>`,
-          ).join("")}
-        </div>
-      </div>
-      <div class="field">
-        <label>Inner margin</label>
-        <div class="btn-group">
-          ${PADDING_PRESETS.map(
-            (preset) =>
-              `<button class="btn sm" type="button" data-padding="${preset.value}" data-active="${currentPadding === preset.value}">${preset.label}</button>`,
-          ).join("")}
-        </div>
-      </div>
-      <div class="field">
-        <label>Outer spacing</label>
-        <div class="btn-group">
-          ${MARGIN_PRESETS.map(
-            (preset) =>
-              `<button class="btn sm" type="button" data-margin="${preset.value}" data-active="${currentMargin === preset.value}">${preset.label}</button>`,
-          ).join("")}
-        </div>
-      </div>
+          ${
+            textual
+              ? colorControlHtml({
+                  id: "prop-color",
+                  label: "Text color",
+                  value: selected.color ?? "#111827",
+                  swatches,
+                  allowNone: false,
+                })
+              : ""
+          }
+          ${colorControlHtml({
+            id: "prop-bg",
+            label: "Background",
+            value: selected.background ?? "transparent",
+            swatches,
+            allowNone: true,
+          })}
+          <div class="field">
+            <label>Visibility (${opacityPct}%)</label>
+            <input id="prop-opacity" type="range" min="10" max="100" step="5" value="${opacityPct}" />
+          </div>
+        `,
+      )}
 
-      <h2 class="props-sub">Position &amp; Size</h2>
-      <div class="xywh">
-        ${numField("Left", "prop-x", selected.x)}
-        ${numField("Top", "prop-y", selected.y)}
-        ${numField("Width", "prop-w", selected.width)}
-        ${numField("Height", "prop-h", selected.height)}
-      </div>
+      ${this.accordionHtml(
+        "border",
+        "Corners, Border & Shadow",
+        SECTION_ICONS.border,
+        `
+          <div class="field">
+            <label>Corner rounding</label>
+            <div class="preset-grid-4">
+              ${CORNER_PRESETS.map(
+                (preset) =>
+                  `<button type="button" data-radius="${preset.value}" data-active="${currentRadius === preset.value}">${preset.label}</button>`,
+              ).join("")}
+            </div>
+            <div class="range-row">
+              <input id="prop-radius-range" type="range" min="0" max="64" step="2" value="${Math.min(64, currentRadius)}" />
+              <input id="prop-radius" type="number" min="0" max="999" value="${currentRadius}" />
+            </div>
+          </div>
+          <div class="field">
+            <label>Outline</label>
+            <div class="preset-grid-4">
+              ${OUTLINE_STYLE_OPTIONS.map(
+                (option) =>
+                  `<button type="button" data-border-style="${option.value}" data-active="${parsedBorder.style === option.value}">${option.label}</button>`,
+              ).join("")}
+            </div>
+          </div>
+          ${
+            parsedBorder.style !== "none"
+              ? `
+            <div class="field">
+              <label>Outline thickness</label>
+              <div class="preset-grid-4">
+                ${OUTLINE_WIDTH_PRESETS.map(
+                  (preset) =>
+                    `<button type="button" data-border-width="${preset.value}" data-active="${Math.round(parsedBorder.width || 2) === preset.value}">${preset.label}</button>`,
+                ).join("")}
+              </div>
+            </div>
+            ${colorControlHtml({
+              id: "prop-border-color",
+              label: "Outline color",
+              value: parsedBorder.color || "#d1d5db",
+              swatches,
+              allowNone: false,
+            })}
+            `
+              : ""
+          }
+          <div class="field">
+            <label>Shadow</label>
+            <div class="preset-grid-3">
+              ${SHADOW_PRESETS.map(
+                (preset) =>
+                  `<button type="button" data-shadow="${preset.id}" data-active="${activeShadowId === preset.id}">${preset.label}</button>`,
+              ).join("")}
+            </div>
+          </div>
+        `,
+      )}
 
-      <h2 class="props-sub">Animation</h2>
-      <div class="field"><label>Entrance</label>
-        <select id="anim-effect">
-          <option value="" ${selected.animation ? "" : "selected"}>None</option>
-          ${ANIMATION_EFFECTS.map(
-            (effect) =>
-              `<option value="${effect}" ${selected.animation?.effect === effect ? "selected" : ""}>${EFFECT_LABELS[effect]}</option>`,
-          ).join("")}
-        </select>
-      </div>
-      ${
-        selected.animation
-          ? `
-        <div class="field"><label>Start</label>
-          <select id="anim-start">
-            <option value="slide" ${selected.animation.step ? "" : "selected"}>With the slide</option>
-            <option value="click" ${selected.animation.step ? "selected" : ""}>On click</option>
-          </select>
-        </div>
-        ${selected.animation.step ? numField("Click order", "anim-step", selected.animation.step) : ""}
-        <p class="hint">Press Play at the top to preview.</p>`
-          : ""
-      }
+      ${this.accordionHtml(
+        "layout",
+        "Spacing, Size & Layer Order",
+        SECTION_ICONS.layout,
+        `
+          <div class="field">
+            <label>Order on page</label>
+            <div class="preset-grid-2">
+              <button id="prop-to-back" type="button" title="Send all the way to the back">To back</button>
+              <button id="prop-backward-2" type="button" title="Move one step backward">Backward</button>
+              <button id="prop-forward-2" type="button" title="Move one step forward">Forward</button>
+              <button id="prop-to-front" type="button" title="Bring all the way to the front">To front</button>
+            </div>
+          </div>
+          <div class="field">
+            <label>Inner margin</label>
+            <div class="preset-grid-4">
+              ${PADDING_PRESETS.map(
+                (preset) =>
+                  `<button type="button" data-padding="${preset.value}" data-active="${currentPadding === preset.value}">${preset.label}</button>`,
+              ).join("")}
+            </div>
+          </div>
+          <div class="field">
+            <label>Outer spacing</label>
+            <div class="preset-grid-4">
+              ${MARGIN_PRESETS.map(
+                (preset) =>
+                  `<button type="button" data-margin="${preset.value}" data-active="${currentMargin === preset.value}">${preset.label}</button>`,
+              ).join("")}
+            </div>
+          </div>
+          <div class="xywh">
+            ${numField("Left", "prop-x", selected.x)}
+            ${numField("Top", "prop-y", selected.y)}
+            ${numField("Width", "prop-w", selected.width)}
+            ${numField("Height", "prop-h", selected.height)}
+          </div>
+          <div class="field"><label>Item label</label><input id="prop-name" value="${escape(selected.name)}" /></div>
+          <div class="field"><label>Entrance animation</label>
+            <select id="anim-effect">
+              <option value="" ${selected.animation ? "" : "selected"}>None</option>
+              ${ANIMATION_EFFECTS.map(
+                (effect) =>
+                  `<option value="${effect}" ${selected.animation?.effect === effect ? "selected" : ""}>${EFFECT_LABELS[effect]}</option>`,
+              ).join("")}
+            </select>
+          </div>
+          ${
+            selected.animation
+              ? `
+            <div class="field"><label>Start</label>
+              <select id="anim-start">
+                <option value="slide" ${selected.animation.step ? "" : "selected"}>With the slide</option>
+                <option value="click" ${selected.animation.step ? "selected" : ""}>On click</option>
+              </select>
+            </div>
+            ${selected.animation.step ? numField("Click order", "anim-step", selected.animation.step) : ""}
+            <p class="hint">Press Play at the top to preview.</p>`
+              : ""
+          }
+        `,
+      )}
     `;
+
+    this.bindAccordions();
 
     // Bind quick actions & layer ordering
     props.querySelector("#prop-dup")?.addEventListener("click", () => this.duplicate());
     props.querySelector("#prop-del")?.addEventListener("click", () => this.removeSelected());
     props.querySelector("#prop-to-back")?.addEventListener("click", () => this.moveLayerToEdge(false));
     props.querySelector("#prop-backward")?.addEventListener("click", () => this.nudgeLayer(-1));
+    props.querySelector("#prop-backward-2")?.addEventListener("click", () => this.nudgeLayer(-1));
     props.querySelector("#prop-forward")?.addEventListener("click", () => this.nudgeLayer(1));
+    props.querySelector("#prop-forward-2")?.addEventListener("click", () => this.nudgeLayer(1));
     props.querySelector("#prop-to-front")?.addEventListener("click", () => this.moveLayerToEdge(true));
+
+    // Bind quick-bar essentials
+    const quickTextColor = props.querySelector<HTMLInputElement>("#quick-text-color");
+    quickTextColor?.addEventListener("input", () => this.previewSelected({ color: quickTextColor.value }));
+    quickTextColor?.addEventListener("change", () => this.mutateSelected({ color: quickTextColor.value }, "Text color"));
+
+    const quickBgColor = props.querySelector<HTMLInputElement>("#quick-bg-color");
+    quickBgColor?.addEventListener("input", () => this.previewSelected({ background: quickBgColor.value }));
+    quickBgColor?.addEventListener("change", () => this.mutateSelected({ background: quickBgColor.value }, "Background"));
+    props.querySelector("#quick-bg-clear")?.addEventListener("click", () =>
+      this.mutateSelected({ background: "transparent" }, "Removed background"),
+    );
+
+    props.querySelector("#quick-size-down")?.addEventListener("click", () => {
+      const next = Math.max(10, Math.round((selected.fontSize ?? 32) - 4));
+      this.mutateSelected({ fontSize: next }, "Text size");
+    });
+    props.querySelector("#quick-size-up")?.addEventListener("click", () => {
+      const next = Math.min(200, Math.round((selected.fontSize ?? 32) + 4));
+      this.mutateSelected({ fontSize: next }, "Text size");
+    });
+    props.querySelector("#quick-bold")?.addEventListener("click", () => {
+      this.mutateSelected({ fontWeight: isBold ? 400 : 700 }, isBold ? "Regular text" : "Bold text");
+    });
+    props.querySelector("#quick-italic")?.addEventListener("click", () => {
+      this.mutateSelected({ fontStyle: isItalic ? "normal" : "italic" }, isItalic ? "Upright text" : "Italic text");
+    });
+    props.querySelector("#prop-file-quick")?.addEventListener("click", () => {
+      this.pendingImageId = selected.id;
+      this.el<HTMLInputElement>("file").click();
+    });
 
     // Bind "Items at this spot" switcher
     props.querySelectorAll<HTMLButtonElement>("[data-overlap-id]").forEach((btn) => {
@@ -2061,7 +2542,7 @@ export class SlideEditor {
     bindNum("prop-h", "height", "Resized");
     this.bindField("prop-name", (value) => this.mutateSelected({ name: value }, "Renamed"));
 
-    if (isTextual(selected)) {
+    if (textual) {
       this.bindField("prop-text", (value) => {
         this.mutateSelected({ text: value }, "Edited text", false);
         const node = this.textNode();
@@ -2075,6 +2556,8 @@ export class SlideEditor {
         const num = Number(value);
         const numInput = props.querySelector<HTMLInputElement>("#prop-size");
         if (numInput) numInput.value = String(num);
+        const quickVal = props.querySelector<HTMLElement>("#quick-size-val");
+        if (quickVal) quickVal.textContent = String(num);
         this.previewSelected({ fontSize: num });
       }, "input");
       this.bindField("prop-size-range", (value) => {
@@ -2393,6 +2876,25 @@ const TYPE_LABELS: Record<SlideComponent["type"], string> = {
   input: "Fill-in box",
   html: "Content block",
 };
+
+const TYPE_ICONS: Record<SlideComponent["type"], string> = {
+  text: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M5 6h14M12 6v13" /></svg>',
+  container: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="3" /></svg>',
+  image: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2.5" /><path d="m7 14 3.5-3.5 6.5 6.5" /><circle cx="8.5" cy="8.5" r="1.3" fill="currentColor" /></svg>',
+  input: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" aria-hidden="true"><rect x="3" y="6" width="18" height="12" rx="2" /><path d="M7 10v4" /></svg>',
+  html: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2" /><path d="M7 9h10M7 13h6" /></svg>',
+};
+
+const SECTION_ICONS = {
+  page: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="3" width="16" height="18" rx="2" /><path d="M8 8h8M8 12h8M8 16h5" /></svg>',
+  text: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" aria-hidden="true"><path d="M5 6h14M12 6v13" /></svg>',
+  colors: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="13.5" cy="6.5" r=".5" fill="currentColor" /><circle cx="17.5" cy="10.5" r=".5" fill="currentColor" /><circle cx="8.5" cy="7.5" r=".5" fill="currentColor" /><circle cx="6.5" cy="12.5" r=".5" fill="currentColor" /><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.93 0 1.5-.67 1.5-1.5 0-.39-.15-.74-.39-1.01-.23-.26-.38-.61-.38-.99 0-.83.67-1.5 1.5-1.5H16c3.31 0 6-2.69 6-6 0-4.96-4.49-9-10-9Z" /></svg>',
+  border: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 9V6a2 2 0 0 1 2-2h3M15 4h3a2 2 0 0 1 2 2v3M20 15v3a2 2 0 0 1-2 2h-3M9 20H6a2 2 0 0 1-2-2v-3" /></svg>',
+  layout: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1" /><rect x="14" y="3" width="7" height="7" rx="1" /><rect x="14" y="14" width="7" height="7" rx="1" /><rect x="3" y="14" width="7" height="7" rx="1" /></svg>',
+  layers: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 3 9 4.5-9 4.5-9-4.5L12 3Z" /><path d="m3 12 9 4.5 9-4.5" /><path d="m3 16.5 9 4.5 9-4.5" /></svg>',
+  add: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9" /><path d="M12 8v8M8 12h8" /></svg>',
+  sparkle: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 3 1.9 5.8a2 2 0 0 0 1.3 1.3L21 12l-5.8 1.9a2 2 0 0 0-1.3 1.3L12 21l-1.9-5.8a2 2 0 0 0-1.3-1.3L3 12l5.8-1.9a2 2 0 0 0 1.3-1.3L12 3Z" /></svg>',
+} as const;
 
 const PAGE_SIZE_PRESETS = [
   { id: "wide", label: "Widescreen", width: 1920, height: 1080 },

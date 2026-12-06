@@ -12,102 +12,127 @@
     />
   </head>
   <body>
-    <div id="app">
+    <div id="app" data-layers-open="false" data-props-open="true" data-filmstrip="true">
       <header class="topbar">
-        <div class="brand">
-          <strong id="deck-title">Langdock slides</strong>
-          <span id="status">Loading…</span>
+        <div class="topbar-left">
+          <div class="brand">
+            <strong id="deck-title">Langdock slides</strong>
+            <span id="status">Loading…</span>
+          </div>
+          <button class="btn pill" id="mode-btn" type="button" title="Switch between open Page view and framed Slide view">
+            <svg class="mode-icon mode-icon-page" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="3" width="16" height="18" rx="2" /><path d="M8 8h8M8 12h8M8 16h5" /></svg>
+            <svg class="mode-icon mode-icon-slide" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2" /><path d="M7 9h10M7 13h6" /></svg>
+            <span id="mode-btn-label">Page</span>
+          </button>
         </div>
-        <div class="topbar-actions">
-          <button class="btn icon ghost" id="undo-btn" type="button" title="Undo (⌘Z)" aria-label="Undo" disabled>
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 14 4 9l5-5" /><path d="M4 9h10.5a5.5 5.5 0 0 1 5.5 5.5v0a5.5 5.5 0 0 1-5.5 5.5H11" /></svg>
-          </button>
-          <button class="btn icon ghost" id="redo-btn" type="button" title="Redo (⇧⌘Z)" aria-label="Redo" disabled>
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 14 5-5-5-5" /><path d="M20 9H9.5A5.5 5.5 0 0 0 4 14.5v0A5.5 5.5 0 0 0 9.5 20H13" /></svg>
-          </button>
+
+        <div class="topbar-center">
+          <div class="insert-group" role="group" aria-label="Add to page">
+            <button class="btn ghost sm-insert" id="add-text-btn" type="button" title="Add text (T)">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" aria-hidden="true"><path d="M5 6h14M12 6v14" /></svg>
+              <span>+ Text</span>
+            </button>
+            <button class="btn ghost sm-insert" id="add-box-btn" type="button" title="Add card or box (F)">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="2" /></svg>
+              <span>+ Box</span>
+            </button>
+            <button class="btn ghost sm-insert" id="add-image-btn" type="button" title="Add picture (I)">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="5" width="16" height="14" rx="2" /><path d="M8 13l3-3 6 6" /><circle cx="9" cy="9" r="1.2" fill="currentColor" /></svg>
+              <span>+ Image</span>
+            </button>
+          </div>
+          <span class="sep"></span>
+          <div class="history-group" role="group" aria-label="History">
+            <button class="btn icon ghost" id="undo-btn" type="button" title="Undo (⌘Z)" aria-label="Undo" disabled>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 14 4 9l5-5" /><path d="M4 9h10.5a5.5 5.5 0 0 1 5.5 5.5v0a5.5 5.5 0 0 1-5.5 5.5H11" /></svg>
+            </button>
+            <button class="btn icon ghost" id="redo-btn" type="button" title="Redo (⇧⌘Z)" aria-label="Redo" disabled>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 14 5-5-5-5" /><path d="M20 9H9.5A5.5 5.5 0 0 0 4 14.5v0A5.5 5.5 0 0 0 9.5 20H13" /></svg>
+            </button>
+          </div>
           <span class="sep"></span>
           <div class="zoom-controls" role="group" aria-label="Canvas zoom">
             <button class="btn icon ghost" id="zoom-out-btn" type="button" title="Zoom out" aria-label="Zoom out">−</button>
-            <button class="btn ghost" id="fit-btn" type="button" title="Fit to window">Fit</button>
+            <button class="btn ghost" id="fit-btn" type="button" title="Fit to window">100%</button>
             <button class="btn icon ghost" id="zoom-in-btn" type="button" title="Zoom in" aria-label="Zoom in">+</button>
           </div>
-          <button class="btn ghost" id="mode-btn" type="button" title="Switch between open Page view and fixed Slide view">Page view</button>
-          <button class="btn ghost" id="reset-btn" type="button">Reset</button>
-          <span class="sep"></span>
-          <button class="btn play" id="play-btn" type="button" title="Play this slide's animations" aria-label="Play animations">
+        </div>
+
+        <div class="topbar-actions">
+          <button class="btn icon ghost" id="layers-toggle-btn" type="button" title="Toggle layers list" aria-label="Toggle layers list" aria-pressed="false">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 3 9 4.5-9 4.5-9-4.5L12 3Z" /><path d="m3 12 9 4.5 9-4.5" /><path d="m3 16.5 9 4.5 9-4.5" /></svg>
+          </button>
+          <button class="btn icon ghost" id="inspector-toggle-btn" type="button" title="Toggle style menu" aria-label="Toggle style menu" aria-pressed="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" y1="21" x2="4" y2="14" /><line x1="4" y1="10" x2="4" y2="3" /><line x1="12" y1="21" x2="12" y2="12" /><line x1="12" y1="8" x2="12" y2="3" /><line x1="20" y1="21" x2="20" y2="16" /><line x1="20" y1="12" x2="20" y2="3" /><line x1="2" y1="14" x2="6" y2="14" /><line x1="10" y1="8" x2="14" y2="8" /><line x1="18" y1="16" x2="22" y2="16" /></svg>
+          </button>
+          <button class="btn play" id="play-btn" type="button" title="Play animations" aria-label="Play animations">
             <svg class="icon-play" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5.6v12.8a1 1 0 0 0 1.5.86l10.2-6.4a1 1 0 0 0 0-1.72L9.5 4.74A1 1 0 0 0 8 5.6Z" /></svg>
             <svg class="icon-stop" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6.5" y="6.5" width="11" height="11" rx="2" /></svg>
             <span>Play</span>
           </button>
-          <button class="btn" id="present-btn" type="button" title="Present from this slide" aria-label="Present"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 4h18M5 4v10a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V4M12 15v5M8 20h8" /></svg><span>Present</span></button>
-          <button class="btn" id="copy-btn" type="button">Copy</button>
-          <button class="btn download" id="download-btn" type="button" title="Download as HTML presentation (keeps animations)" aria-label="Download HTML"><svg class="dl" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11M7 10l5 5 5-5M4 19h16" /></svg>HTML</button>
-          <button class="btn download" id="pptx-btn" type="button" title="Download as PowerPoint (.pptx)" aria-label="Download PPTX"><svg class="dl" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11M7 10l5 5 5-5M4 19h16" /></svg>PPTX</button>
-          <button class="btn primary" id="save-btn" type="button">Save</button>
-          <button class="btn icon" id="theme-btn" type="button" title="Switch to light mode" aria-label="Switch to light mode">
+          <button class="btn" id="present-btn" type="button" title="Present full screen" aria-label="Present">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 4h18M5 4v10a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V4M12 15v5M8 20h8" /></svg>
+            <span>Present</span>
+          </button>
+
+          <details class="export-menu" id="export-menu">
+            <summary class="btn" title="Save, download, or import">
+              <span>Export</span>
+              <svg class="chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6" /></svg>
+            </summary>
+            <div class="export-popover" role="menu">
+              <button class="menu-item download" id="download-btn" type="button" role="menuitem">
+                <svg class="dl" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11M7 10l5 5 5-5M4 19h16" /></svg>
+                <span>Download HTML</span>
+              </button>
+              <button class="menu-item download" id="pptx-btn" type="button" role="menuitem">
+                <svg class="dl" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11M7 10l5 5 5-5M4 19h16" /></svg>
+                <span>Download PowerPoint (.pptx)</span>
+              </button>
+              <button class="menu-item" id="copy-btn" type="button" role="menuitem">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2" /><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" /></svg>
+                <span>Copy HTML</span>
+              </button>
+              <button class="menu-item" id="import-btn" type="button" role="menuitem">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 15V4M7 9l5-5 5 5M4 19h16" /></svg>
+                <span>Import file</span>
+              </button>
+              <button class="menu-item" id="save-btn" type="button" role="menuitem">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2Z" /><polyline points="17 21 17 13 7 13 7 21" /></svg>
+                <span>Save now</span>
+              </button>
+              <div class="menu-sep"></div>
+              <button class="menu-item danger" id="reset-btn" type="button" role="menuitem">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 7h14M9 7V5h6v2M8 7l1 12h6l1-12" /></svg>
+                <span>Clear</span>
+              </button>
+            </div>
+          </details>
+
+          <button class="btn icon ghost" id="theme-btn" type="button" title="Switch to light mode" aria-label="Switch to light mode">
             <!-- sun (shown in dark mode) -->
             <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"><circle cx="12" cy="12" r="4" /><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41" /></svg>
             <!-- moon (shown in light mode) -->
             <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5Z" /></svg>
           </button>
           <!-- Side panel only: toggle the tool/layer/props panels, or go full screen. -->
-          <button class="btn icon" id="panels-btn" type="button" title="Show panels" aria-label="Show panels" aria-pressed="false">
+          <button class="btn icon ghost" id="panels-btn" type="button" title="Show panels" aria-label="Show panels" aria-pressed="false">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2" /><path d="M9 5v14M15 5v14" /></svg>
           </button>
-          <button class="btn icon" id="maximize-btn" type="button" title="Full screen" aria-label="Full screen">
+          <button class="btn icon ghost" id="maximize-btn" type="button" title="Full screen" aria-label="Full screen">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M14 4h6v6M10 20H4v-6M20 4l-7 7M4 20l7-7" /></svg>
           </button>
         </div>
       </header>
       <div class="workspace">
-        <aside class="rail">
-          <h2>Insert</h2>
-          <div class="tool-list">
-            <button class="tool active" data-tool="select" type="button">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round">
-                <path d="M4 4l8 16 2-7 7-2z" />
-              </svg>
-              <span>Select</span>
-              <kbd>V</kbd>
-            </button>
-            <button class="tool" data-tool="text" type="button">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round">
-                <path d="M5 6h14M12 6v14" />
-              </svg>
-              <span>Text</span>
-              <kbd>T</kbd>
-            </button>
-            <button class="tool" data-tool="image" type="button">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round">
-                <rect x="4" y="5" width="16" height="14" rx="2" />
-                <path d="M8 13l3-3 6 6" />
-                <circle cx="9" cy="9" r="1.2" fill="currentColor" />
-              </svg>
-              <span>Image</span>
-              <kbd>I</kbd>
-            </button>
-            <button class="tool" data-tool="container" type="button">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75">
-                <rect x="5" y="5" width="14" height="14" rx="2" />
-              </svg>
-              <span>Frame</span>
-              <kbd>F</kbd>
-            </button>
-            <button class="tool" data-tool="input" type="button" title="Input field: typed into while presenting">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
-                <rect x="3" y="7" width="18" height="10" rx="2" />
-                <path d="M7 10v4" />
-              </svg>
-              <span>Field</span>
-            </button>
-          </div>
+        <aside class="rail" id="rail-drawer">
           <div class="rail-head">
             <h2>Layers</h2>
             <div class="layer-actions">
               <button id="front-btn" type="button" title="Bring forward" aria-label="Bring forward">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M6 11l6-6 6 6" /></svg>
               </button>
-              <button id="back-btn" type="button" title="Send back" aria-label="Send back">
+              <button id="back-btn" type="button" title="Send backward" aria-label="Send backward">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M6 13l6 6 6-6" /></svg>
               </button>
               <button id="delete-btn" type="button" title="Delete" aria-label="Delete">
@@ -116,6 +141,13 @@
             </div>
           </div>
           <div class="layers" id="layers"></div>
+          <div class="tool-list" hidden>
+            <button class="tool active" data-tool="select" type="button"><span>Select</span></button>
+            <button class="tool" data-tool="text" type="button"><span>Text</span></button>
+            <button class="tool" data-tool="image" type="button"><span>Image</span></button>
+            <button class="tool" data-tool="container" type="button"><span>Frame</span></button>
+            <button class="tool" data-tool="input" type="button"><span>Field</span></button>
+          </div>
         </aside>
         <div class="viewport-wrap">
           <div id="viewport">
@@ -127,11 +159,12 @@
         </div>
         <aside class="props" id="props"></aside>
       </div>
-      <div class="filmstrip">
+      <div class="filmstrip" id="filmstrip">
         <div class="thumbs" id="thumbs"></div>
-        <button class="add-slide" id="add-slide" type="button" title="Add slide" aria-label="Add slide">+</button>
+        <button class="add-slide" id="add-slide" type="button" title="Add page" aria-label="Add page">+</button>
       </div>
       <input id="file" type="file" accept="image/*" hidden />
+      <input id="import-file" type="file" accept=".html,.htm,image/*" hidden />
     </div>
     <!-- Replaced by the MCP server with its public URL when served as an app resource. -->
     <script>window.__CANVAS_BASE__="";</script>
