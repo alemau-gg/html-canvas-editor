@@ -193,3 +193,88 @@ test("color and border helpers parse, format, and collect deck swatches", () => 
   const colors = collectDeckColors(deck);
   assert.equal(colors.length > 4, true);
 });
+
+import { stripInlineHtmlToText } from "./render.ts";
+
+test("multi-section report and dashboard HTML stays in single-page free mode", () => {
+  const reportHtml = `
+    <!DOCTYPE html>
+    <html>
+      <head><title>Bolton Group Brief</title></head>
+      <body style="background:#f5f4ef;width:1280px;min-height:1600px">
+        <section class="card" style="background:#ffffff;border-radius:12px;padding:24px">
+          <p><strong>Environment.</strong> Reduce environmental footprint across sourcing and packaging.</p>
+          <p><strong>Values.</strong> create value responsibly and share it fairly across the supply chain and communities</p>
+        </section>
+        <section class="card" style="background:#ffffff;border-radius:12px;padding:24px">
+          <h2>Assessment</h2>
+          <p>Based on the sources reviewed</p>
+          <h3>Strengths</h3>
+          <ul>
+            <li>National leaders in several categories, across food and home care</li>
+            <li>Diversified across food, home care, personal care and adhesives</li>
+          </ul>
+          <h3>Open questions</h3>
+          <ul>
+            <li><span class="badge" style="background:#fef3c7;color:#92400e">VERIFY</span> <strong>Current revenue.</strong> The latest confirmed figure is 2021.</li>
+            <li><span class="badge" style="background:#fef3c7;color:#92400e">VERIFY</span> <strong>Plant count.</strong> Sources report 17 or 15 production plants.</li>
+          </ul>
+        </section>
+        <section class="card" style="background:#ffffff;border-radius:12px;padding:24px">
+          <h2>Sources</h2>
+          <p>Pages consulted for this report</p>
+        </section>
+      </body>
+    </html>
+  `;
+
+  const deck = htmlToDeck(reportHtml);
+  assert.equal(deck.mode, "free");
+  assert.equal(deck.slides.length, 1);
+
+  const components = deck.slides[0]!.components;
+  const valuesText = components.find((c) => c.type === "text" && c.text?.includes("create value responsibly"));
+  assert.ok(valuesText, "keeps inline bold lead-in and body copy together in one text layer");
+  assert.equal(
+    valuesText.text,
+    "Values. create value responsibly and share it fairly across the supply chain and communities",
+  );
+  assert.match(valuesText.html ?? "", /<strong>Values\.<\/strong>/);
+
+  const badgeText = components.find((c) => c.type === "text" && c.text === "VERIFY");
+  const revenueText = components.find((c) => c.type === "text" && c.text?.includes("Current revenue."));
+  assert.ok(badgeText);
+  assert.ok(revenueText);
+  assert.ok(
+    revenueText.x >= badgeText.x + badgeText.width,
+    "places lead-in text to the right of its VERIFY badge without overlapping",
+  );
+  assert.match(revenueText.html ?? "", /<strong>Current revenue\.<\/strong>/);
+});
+
+test("preserves inline HTML formatting across export and falls back cleanly when text is edited", () => {
+  const deck = emptyDeck("Inline Formatting");
+  const richText = {
+    ...defaultComponent("text", 120, 160),
+    text: "Current revenue. The latest confirmed figure is 2021.",
+    html: "<strong>Current revenue.</strong> The latest confirmed figure is 2021.",
+  };
+  deck.slides[0]!.components.push(richText);
+
+  const exported = deckToHtml(deck);
+  assert.match(exported, /<strong>Current revenue\.<\/strong> The latest confirmed figure is 2021\./);
+
+  const bare = exported.replace(/<script type="application\/json" id="deck-data">[\s\S]*?<\/script>/, "");
+  const restored = htmlToDeck(bare);
+  const restoredText = restored.slides[0]!.components.find((c) => c.id === richText.id);
+  assert.ok(restoredText);
+  assert.equal(restoredText.text, richText.text);
+  assert.equal(restoredText.html, richText.html);
+  assert.equal(stripInlineHtmlToText(restoredText.html!), restoredText.text);
+
+  // When a user edits the plain text in the canvas, stale inline HTML is ignored on export.
+  restoredText.text = "Updated revenue figure confirmed for 2025.";
+  const reExported = deckToHtml(restored);
+  assert.match(reExported, /Updated revenue figure confirmed for 2025\./);
+  assert.ok(!reExported.includes("<strong>Current revenue.</strong>"));
+});
