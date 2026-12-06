@@ -1,19 +1,29 @@
-import { cssColorToHex } from "./color.ts";
+import {
+  collectDeckColors,
+  cssColorToHex,
+  cssColorValue,
+  formatBorder,
+  isTransparent,
+  parseBorder,
+  resolveComponentBorder,
+} from "./color.ts";
 import { ensureFontStyles, flattenHtmlDocument, needsFlatten, prepareDeckFonts } from "./flatten.ts";
 import { STEP_GAP_MS, animationValue, deckToHtml } from "./html.ts";
 import { Presenter } from "./presenter.ts";
 import type { FieldEdit } from "./presenter.ts";
 import { componentNode, ensureAnimationKeyframes } from "./render.ts";
-import type { AnimationEffect, LayerAnimation } from "./types.ts";
+import type { AnimationEffect, BorderStyle, CanvasMode, LayerAnimation, TextAlign } from "./types.ts";
 import type { Deck, Slide, SlideComponent } from "./types.ts";
 import {
   ANIMATION_EFFECTS,
   SLIDE_HEIGHT,
   SLIDE_WIDTH,
   clampComponent,
+  contentBounds,
   defaultComponent,
   emptySlide,
   isTextual,
+  slideSize,
   uid,
 } from "./types.ts";
 import "./editor.css";
@@ -58,6 +68,7 @@ export class SlideEditor {
   slideIndex = 0;
   /** Selected layer ids, in selection order. The last one drives the props panel. */
   selectedIds: string[] = [];
+  hoveredId: string | null = null;
   tool: Tool = "select";
   zoom = 0.4;
   panX = 48;
@@ -221,15 +232,56 @@ export class SlideEditor {
     if (redraw) this.render();
   }
 
+  private size(): { width: number; height: number } {
+    return slideSize(this.deck, this.current());
+  }
+
+  private clampOpts() {
+    const size = this.size();
+    return {
+      boxed: this.deck.mode === "slide",
+      maxWidth: size.width,
+      maxHeight: size.height,
+    };
+  }
+
+  private setHovered(id: string | null) {
+    if (this.hoveredId === id) return;
+    this.hoveredId = id;
+    this.renderOverlay();
+    this.root.querySelectorAll<HTMLElement>("#layers .layer").forEach((btn) => {
+      btn.dataset.hovered = String(btn.dataset.id === id);
+    });
+  }
+
   private mutateSelected(patch: Partial<SlideComponent>, label?: string, redraw = true) {
     const slide = this.current();
     const index = slide.components.findIndex((component) => component.id === this.selectedId);
     if (index < 0) return;
-    slide.components[index] = clampComponent({
-      ...slide.components[index]!,
-      ...patch,
-    });
+    slide.components[index] = clampComponent(
+      {
+        ...slide.components[index]!,
+        ...patch,
+      },
+      this.clampOpts(),
+    );
     this.commit(label, redraw);
+  }
+
+  /** Live preview mutation without pushing a history step on every drag tick of a color picker. */
+  private previewSelected(patch: Partial<SlideComponent>) {
+    const slide = this.current();
+    const index = slide.components.findIndex((component) => component.id === this.selectedId);
+    if (index < 0) return;
+    slide.components[index] = clampComponent(
+      {
+        ...slide.components[index]!,
+        ...patch,
+      },
+      this.clampOpts(),
+    );
+    this.renderSlide();
+    this.renderOverlay();
   }
 
   private bind() {
@@ -247,6 +299,23 @@ export class SlideEditor {
       this.userZoomed = false;
       this.fit();
     });
+    this.root.querySelector("#undo-btn")?.addEventListener("click", () => this.undo());
+    this.root.querySelector("#redo-btn")?.addEventListener("click", () => this.redo());
+    this.root.querySelector("#zoom-in-btn")?.addEventListener("click", () => {
+      this.userZoomed = true;
+      const rect = this.el("viewport").getBoundingClientRect();
+      this.zoomAt(this.zoom * 1.25, rect.left + rect.width / 2, rect.top + rect.height / 2);
+    });
+    this.root.querySelector("#zoom-out-btn")?.addEventListener("click", () => {
+      this.userZoomed = true;
+      const rect = this.el("viewport").getBoundingClientRect();
+      this.zoomAt(this.zoom / 1.25, rect.left + rect.width / 2, rect.top + rect.height / 2);
+    });
+    this.root.querySelector("#mode-btn")?.addEventListener("click", () => {
+      this.deck.mode = this.deck.mode === "slide" ? "free" : "slide";
+      this.commit(this.deck.mode === "slide" ? "Slide view" : "Page view");
+      this.fit();
+    });
     this.el("add-slide").addEventListener("click", () => this.addSlide());
     this.bindFilmstrip();
     this.el("delete-btn").addEventListener("click", () => this.removeSelected());
@@ -255,6 +324,7 @@ export class SlideEditor {
 
     const viewport = this.el("viewport");
     viewport.addEventListener("pointerdown", (event) => this.onPointerDown(event));
+    viewport.addEventListener("pointerleave", () => this.setHovered(null));
     window.addEventListener("pointermove", (event) => this.onPointerMove(event));
     window.addEventListener("pointerup", () => this.onPointerUp());
     viewport.addEventListener(
@@ -305,15 +375,35 @@ export class SlideEditor {
     return node;
   }
 
+  private syncStageDimensions() {
+    const size = this.size();
+    const stage = this.el("stage");
+    const slide = this.el("slide");
+    const overlay = this.el("overlay");
+    stage.style.width = `${size.width}px`;
+    stage.style.height = `${size.height}px`;
+    slide.style.width = `${size.width}px`;
+    slide.style.height = `${size.height}px`;
+    slide.dataset.mode = this.deck.mode ?? "free";
+    overlay.style.width = `${size.width}px`;
+    overlay.style.height = `${size.height}px`;
+  }
+
   private fit() {
+    this.syncStageDimensions();
     const viewport = this.el("viewport");
     const pad = 40;
     const width = viewport.clientWidth;
     const height = viewport.clientHeight;
     if (width < 40 || height < 40) return;
-    this.zoom = Math.max(0.08, Math.min((width - pad) / SLIDE_WIDTH, (height - pad) / SLIDE_HEIGHT));
-    this.panX = (width - SLIDE_WIDTH * this.zoom) / 2;
-    this.panY = (height - SLIDE_HEIGHT * this.zoom) / 2;
+    const size = this.size();
+    const bounds =
+      this.deck.mode === "slide"
+        ? { x: 0, y: 0, width: size.width, height: size.height }
+        : contentBounds(this.current(), size.width, size.height);
+    this.zoom = Math.max(0.05, Math.min(2.5, Math.min((width - pad) / bounds.width, (height - pad) / bounds.height)));
+    this.panX = (width - bounds.width * this.zoom) / 2 - bounds.x * this.zoom;
+    this.panY = (height - bounds.height * this.zoom) / 2 - bounds.y * this.zoom;
     this.applyTransform();
     this.renderStatus();
   }
@@ -325,7 +415,7 @@ export class SlideEditor {
 
   /** Change zoom keeping the slide point under (clientX, clientY) fixed. */
   private zoomAt(next: number, clientX: number, clientY: number) {
-    const zoom = Math.min(1.8, Math.max(0.08, next));
+    const zoom = Math.min(3.0, Math.max(0.05, next));
     const rect = this.el("viewport").getBoundingClientRect();
     const px = clientX - rect.left;
     const py = clientY - rect.top;
@@ -352,22 +442,28 @@ export class SlideEditor {
   private clientToSlide(event: PointerEvent | MouseEvent | DragEvent): { x: number; y: number } {
     const rect = this.el("slide").getBoundingClientRect();
     if (rect.width < 1 || rect.height < 1) return { x: 0, y: 0 };
+    const size = this.size();
     return {
-      x: ((event.clientX - rect.left) / rect.width) * SLIDE_WIDTH,
-      y: ((event.clientY - rect.top) / rect.height) * SLIDE_HEIGHT,
+      x: ((event.clientX - rect.left) / rect.width) * size.width,
+      y: ((event.clientY - rect.top) / rect.height) * size.height,
     };
   }
 
-  private hit(x: number, y: number): SlideComponent | undefined {
+  /** All layers containing (x, y), ordered from top-most to bottom-most. */
+  private hitsAt(x: number, y: number): SlideComponent[] {
     return [...this.current().components]
       .reverse()
-      .find(
+      .filter(
         (component) =>
           x >= component.x &&
           y >= component.y &&
           x <= component.x + component.width &&
           y <= component.y + component.height,
       );
+  }
+
+  private hit(x: number, y: number): SlideComponent | undefined {
+    return this.hitsAt(x, y)[0];
   }
 
   private onPointerDown(event: PointerEvent) {
@@ -403,7 +499,14 @@ export class SlideEditor {
       return;
     }
 
-    const hit = this.hit(point.x, point.y);
+    const hits = this.hitsAt(point.x, point.y);
+    let hit = hits[0];
+    if (event.altKey && hits.length > 1 && this.selectedId) {
+      const currentIdx = hits.findIndex((c) => c.id === this.selectedId);
+      if (currentIdx >= 0) {
+        hit = hits[(currentIdx + 1) % hits.length];
+      }
+    }
     const additive = event.shiftKey || event.metaKey || event.ctrlKey;
     const now = performance.now();
     const isDouble =
@@ -464,7 +567,8 @@ export class SlideEditor {
   }
 
   private insideSlide(point: { x: number; y: number }): boolean {
-    return point.x >= 0 && point.y >= 0 && point.x <= SLIDE_WIDTH && point.y <= SLIDE_HEIGHT;
+    const size = this.size();
+    return point.x >= 0 && point.y >= 0 && point.x <= size.width && point.y <= size.height;
   }
 
   /** Marquee rectangle in slide coordinates, from the drag start to `point`. */
@@ -476,7 +580,17 @@ export class SlideEditor {
   }
 
   private onPointerMove(event: PointerEvent) {
-    if (!this.drag) return;
+    if (!this.drag) {
+      const target = event.target as HTMLElement | null;
+      if (target && this.el("viewport").contains(target) && !target.closest(".handle")) {
+        const point = this.clientToSlide(event);
+        const hit = this.hit(point.x, point.y);
+        this.setHovered(hit?.id ?? null);
+      } else if (this.hoveredId) {
+        this.setHovered(null);
+      }
+      return;
+    }
     if (this.drag.kind === "pan") {
       this.panX = event.clientX - this.drag.startX;
       this.panY = event.clientY - this.drag.startY;
@@ -504,8 +618,9 @@ export class SlideEditor {
 
     const useGrid = !event.altKey;
     const rect = this.el("slide").getBoundingClientRect();
-    const dx = ((event.clientX - this.drag.startX) / rect.width) * SLIDE_WIDTH;
-    const dy = ((event.clientY - this.drag.startY) / rect.height) * SLIDE_HEIGHT;
+    const size = this.size();
+    const dx = ((event.clientX - this.drag.startX) / Math.max(rect.width, 1)) * size.width;
+    const dy = ((event.clientY - this.drag.startY) / Math.max(rect.height, 1)) * size.height;
     const slide = this.current();
 
     if (this.drag.kind === "move") {
@@ -514,12 +629,14 @@ export class SlideEditor {
       const origin = this.drag.origin;
       const sx = snap(origin.x + dx, useGrid) - origin.x;
       const sy = snap(origin.y + dy, useGrid) - origin.y;
-      // Clamp as a group: nobody moves further than the tightest layer allows.
       let gx = sx;
       let gy = sy;
-      for (const o of this.drag.origins ?? [origin]) {
-        gx = Math.max(-o.x, Math.min(gx, SLIDE_WIDTH - o.width - o.x));
-        gy = Math.max(-o.y, Math.min(gy, SLIDE_HEIGHT - o.height - o.y));
+      // Only clamp to slide bounds when explicitly in boxed slide mode.
+      if (this.deck.mode === "slide") {
+        for (const o of this.drag.origins ?? [origin]) {
+          gx = Math.max(-o.x, Math.min(gx, size.width - o.width - o.x));
+          gy = Math.max(-o.y, Math.min(gy, size.height - o.height - o.y));
+        }
       }
       for (const o of this.drag.origins ?? [origin]) {
         const index = slide.components.findIndex((component) => component.id === o.id);
@@ -531,7 +648,10 @@ export class SlideEditor {
       const origin = this.drag.origin;
       const index = slide.components.findIndex((component) => component.id === origin.id);
       if (index < 0) return;
-      slide.components[index] = clampComponent(resizeBox(origin, this.drag.handle!, dx, dy, useGrid));
+      slide.components[index] = clampComponent(
+        resizeBox(origin, this.drag.handle!, dx, dy, useGrid),
+        this.clampOpts(),
+      );
       this.positionNode(slide.components[index]!);
     }
     this.renderOverlay();
@@ -615,7 +735,7 @@ export class SlideEditor {
     const created = defaultComponent(type, 0, 0);
     created.x = snap(x - created.width / 2, true);
     created.y = snap(y - created.height / 2, true);
-    this.current().components.push(clampComponent(created));
+    this.current().components.push(clampComponent(created, this.clampOpts()));
     this.selectedId = created.id;
     this.tool = "select";
     if (type === "image" && pickImage) {
@@ -721,6 +841,17 @@ export class SlideEditor {
       for (const i of indices) [items[i], items[i - 1]] = [items[i - 1]!, items[i]!];
     }
     this.commit(direction > 0 ? "Brought forward" : "Sent back");
+  }
+
+  /** Move the selection all the way to the front or back of the slide. */
+  private moveLayerToEdge(toFront: boolean) {
+    const slide = this.current();
+    const selected = slide.components.filter((c) => this.isSelected(c.id));
+    if (!selected.length) return;
+    const rest = slide.components.filter((c) => !this.isSelected(c.id));
+    if (!rest.length) return;
+    slide.components = toFront ? [...rest, ...selected] : [...selected, ...rest];
+    this.commit(toFront ? "Brought to front" : "Sent to back");
   }
 
   private addSlide() {
@@ -1038,13 +1169,16 @@ export class SlideEditor {
     const selected = this.selectedAll();
     if (!selected.length) return;
     const copies = selected.map((component) =>
-      clampComponent({
-        ...structuredClone(component),
-        id: uid(component.type),
-        x: component.x + 24,
-        y: component.y + 24,
-        name: `${component.name} copy`,
-      }),
+      clampComponent(
+        {
+          ...structuredClone(component),
+          id: uid(component.type),
+          x: component.x + 24,
+          y: component.y + 24,
+          name: `${component.name} copy`,
+        },
+        this.clampOpts(),
+      ),
     );
     this.current().components.push(...copies);
     this.selectedIds = copies.map((copy) => copy.id);
@@ -1067,7 +1201,7 @@ export class SlideEditor {
     slide.components = slide.components.map((component) => {
       if (!this.isSelected(component.id)) return component;
       changed = true;
-      return clampComponent({ ...component, ...patch(component) });
+      return clampComponent({ ...component, ...patch(component) }, this.clampOpts());
     });
     if (changed) this.commit(label);
   }
@@ -1132,13 +1266,27 @@ export class SlideEditor {
   }
 
   private renderStatus() {
+    const modeLabel = this.deck.mode === "slide" ? "Slide view" : "Page view";
     this.el("status").textContent =
-      `${this.status} · ${Math.round(this.zoom * 100)}% · 16:9 · ${this.slideIndex + 1}/${this.deck.slides.length}`;
+      `${this.status} · ${Math.round(this.zoom * 100)}% · ${modeLabel} · ${this.slideIndex + 1}/${this.deck.slides.length}`;
+    const fitBtn = this.root.querySelector<HTMLButtonElement>("#fit-btn");
+    if (fitBtn) fitBtn.textContent = `${Math.round(this.zoom * 100)}%`;
+    const undoBtn = this.root.querySelector<HTMLButtonElement>("#undo-btn");
+    if (undoBtn) undoBtn.disabled = this.history.length === 0;
+    const redoBtn = this.root.querySelector<HTMLButtonElement>("#redo-btn");
+    if (redoBtn) redoBtn.disabled = this.future.length === 0;
+    const modeBtn = this.root.querySelector<HTMLButtonElement>("#mode-btn");
+    if (modeBtn) {
+      const m = this.deck.mode ?? "free";
+      modeBtn.dataset.mode = m;
+      modeBtn.textContent = m === "slide" ? "Slide view" : "Page view";
+    }
   }
 
   private renderSlide() {
     // Rebuilt nodes drop the running animations; end the playback with them.
     this.stopAnimations();
+    this.syncStageDimensions();
     const slide = this.current();
     const node = this.el("slide");
     node.style.background = slide.background;
@@ -1150,6 +1298,22 @@ export class SlideEditor {
     const marquee = overlay.querySelector(".marquee");
     overlay.replaceChildren(...(marquee ? [marquee] : []));
     if (this.editing) return;
+    if (this.hoveredId && !this.isSelected(this.hoveredId)) {
+      const hovered = this.current().components.find((c) => c.id === this.hoveredId);
+      if (hovered) {
+        const hoverBox = document.createElement("div");
+        hoverBox.className = "hover-box";
+        hoverBox.style.left = `${hovered.x}px`;
+        hoverBox.style.top = `${hovered.y}px`;
+        hoverBox.style.width = `${hovered.width}px`;
+        hoverBox.style.height = `${hovered.height}px`;
+        const label = document.createElement("div");
+        label.className = "hover-label";
+        label.textContent = hovered.name || TYPE_LABELS[hovered.type] || "Item";
+        hoverBox.append(label);
+        overlay.append(hoverBox);
+      }
+    }
     const selected = this.selectedAll();
     if (!selected.length) return;
     const single = selected.length === 1;
@@ -1189,12 +1353,19 @@ export class SlideEditor {
       const button = document.createElement("button");
       button.type = "button";
       button.className = "layer";
+      button.dataset.id = component.id;
       button.dataset.active = String(this.isSelected(component.id));
+      button.dataset.hovered = String(this.hoveredId === component.id);
       const anim = component.animation;
       const badge = anim
         ? `<i class="anim-badge" title="${escape(describeAnimation(anim))}">${anim.step ? `▶${anim.step}` : "▶"}</i>`
         : "";
-      button.innerHTML = `<small>${component.type}</small><span>${escape(component.name)}</span>${badge}`;
+      const friendlyType = TYPE_LABELS[component.type] ?? "Item";
+      button.innerHTML = `<small>${friendlyType}</small><span>${escape(component.name)}</span>${badge}`;
+      button.addEventListener("pointerenter", () => this.setHovered(component.id));
+      button.addEventListener("pointerleave", () => {
+        if (this.hoveredId === component.id) this.setHovered(null);
+      });
       button.addEventListener("click", (event) => {
         if (event.shiftKey || event.metaKey || event.ctrlKey) {
           this.selectedIds = this.isSelected(component.id)
@@ -1225,9 +1396,13 @@ export class SlideEditor {
     ) {
       return cached.node;
     }
+    const size = slideSize(this.deck, slide);
     const node = document.createElement("div");
     node.className = "thumb-slide";
     node.style.background = slide.background;
+    node.style.width = `${size.width}px`;
+    node.style.height = `${size.height}px`;
+    node.style.transform = `scale(${Math.min(136 / size.width, 76.5 / size.height)})`;
     for (const component of slide.components) {
       const el = componentNode(component);
       // Editor lookups go by `.el[data-id]`; the copy must never match.
@@ -1281,6 +1456,44 @@ export class SlideEditor {
     if (hadFocus) thumbs.querySelector<HTMLElement>('.thumb[data-active="true"] .thumb-select')?.focus();
   }
 
+  /** Items on the current slide whose bounding boxes overlap `target` (top-most first). */
+  private overlappingLayers(target: SlideComponent): SlideComponent[] {
+    return [...this.current().components].reverse().filter((c) => intersects(c, target));
+  }
+
+  /** Wire up a color picker, optional "None" toggle, optional eyedropper, and swatch buttons. */
+  private bindColorControl(opts: {
+    id: string;
+    onPreview: (color: string) => void;
+    onCommit: (color: string, label: string) => void;
+    label: string;
+  }) {
+    const props = this.el("props");
+    const input = props.querySelector<HTMLInputElement>(`#${opts.id}`);
+    input?.addEventListener("input", () => opts.onPreview(input.value));
+    input?.addEventListener("change", () => opts.onCommit(input.value, opts.label));
+    props.querySelector<HTMLButtonElement>(`#${opts.id}-none`)?.addEventListener("click", () => {
+      opts.onCommit("transparent", `Removed ${opts.label.toLowerCase()}`);
+    });
+    props.querySelector<HTMLButtonElement>(`#${opts.id}-pick`)?.addEventListener("click", async () => {
+      const EyeDropperCtor = (window as unknown as { EyeDropper?: new () => { open: () => Promise<{ sRGBHex: string }> } })
+        .EyeDropper;
+      if (!EyeDropperCtor) return;
+      try {
+        const result = await new EyeDropperCtor().open();
+        if (result?.sRGBHex) opts.onCommit(result.sRGBHex, opts.label);
+      } catch {
+        // User canceled eyedropper
+      }
+    });
+    props.querySelectorAll<HTMLButtonElement>(`[data-swatch-for="${opts.id}"]`).forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const color = btn.dataset.color ?? "#ffffff";
+        opts.onCommit(color, color === "transparent" ? `Removed ${opts.label.toLowerCase()}` : opts.label);
+      });
+    });
+  }
+
   private renderProps() {
     const props = this.el("props");
     const selected = this.selected();
@@ -1289,35 +1502,109 @@ export class SlideEditor {
       if (selected) this.syncPropValues(selected);
       return;
     }
+
+    const swatches = collectDeckColors(this.deck);
+
     if (!selected) {
-      const animated = this.current().components.filter((component) => component.animation).length;
+      const slide = this.current();
+      const size = this.size();
+      const mode: CanvasMode = this.deck.mode ?? "free";
+      const animated = slide.components.filter((component) => component.animation).length;
       const first = this.slideIndex === 0;
       const last = this.slideIndex === this.deck.slides.length - 1;
       const only = this.deck.slides.length <= 1;
+      const activePreset = PAGE_SIZE_PRESETS.find((p) => p.width === size.width && p.height === size.height)?.id ?? "";
+
       props.innerHTML = `
-        <h2>Slide ${this.slideIndex + 1} of ${this.deck.slides.length}</h2>
-        <div class="field"><label>Name</label><input id="slide-name" value="${escape(this.current().name)}" /></div>
-        <div class="field"><label>Background</label><input id="slide-bg" type="color" value="${cssColorToHex(this.current().background)}" /></div>
+        <h2>${mode === "slide" ? "Slide" : "Page"} ${this.slideIndex + 1} of ${this.deck.slides.length}</h2>
+        <div class="field">
+          <label>Canvas view</label>
+          <div class="btn-group">
+            <button class="btn sm" type="button" data-view-mode="free" data-active="${mode === "free"}" title="Scales smoothly and never cuts off content">Page view</button>
+            <button class="btn sm" type="button" data-view-mode="slide" data-active="${mode === "slide"}" title="Frames content inside the slide border">Slide view</button>
+          </div>
+          <p class="hint">${mode === "free" ? "Open canvas: nothing is boxed in or cut off." : "Slide frame: content is framed to the slide edges."}</p>
+        </div>
+        <div class="field">
+          <label>Page layout</label>
+          <div class="btn-group">
+            ${PAGE_SIZE_PRESETS.map(
+              (preset) =>
+                `<button class="btn sm" type="button" data-page-preset="${preset.id}" data-active="${activePreset === preset.id}">${preset.label}</button>`,
+            ).join("")}
+            <button class="btn sm" type="button" id="page-fit-content" title="Adjust page size to fit all items">Fit to content</button>
+          </div>
+        </div>
+        <div class="field"><label>Page name</label><input id="slide-name" value="${escape(slide.name)}" /></div>
+        ${colorControlHtml({
+          id: "slide-bg",
+          label: "Background",
+          value: slide.background,
+          swatches,
+          allowNone: false,
+        })}
         <div class="prop-row slide-actions">
-          <button class="btn icon" id="slide-left" type="button" title="Move slide left" aria-label="Move slide left" ${first ? "disabled" : ""}>
+          <button class="btn icon" id="slide-left" type="button" title="Move slide earlier" aria-label="Move slide earlier" ${first ? "disabled" : ""}>
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 12H5M11 6l-6 6 6 6" /></svg>
           </button>
-          <button class="btn icon" id="slide-right" type="button" title="Move slide right" aria-label="Move slide right" ${last ? "disabled" : ""}>
+          <button class="btn icon" id="slide-right" type="button" title="Move slide later" aria-label="Move slide later" ${last ? "disabled" : ""}>
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6" /></svg>
           </button>
           <button class="btn" id="slide-delete" type="button" ${only ? "disabled" : ""}>Delete slide</button>
         </div>
-        <div class="field"><label>Deck title</label><input id="deck-name" value="${escape(this.deck.title)}" /></div>
+        <div class="field"><label>Title</label><input id="deck-name" value="${escape(this.deck.title)}" /></div>
         ${
           animated
             ? `<h2 class="props-sub">Animation</h2>
-        <p class="hint">${animated} animated ${animated === 1 ? "layer" : "layers"} on this slide.</p>
+        <p class="hint">${animated} animated ${animated === 1 ? "item" : "items"} on this page.</p>
         <button class="btn wide" id="slide-anim-clear" type="button">Remove all animations</button>`
             : ""
         }
-        <p class="empty-props">Select several layers and choose Appear one by one to build them on click. Click a layer to edit. Double-click or press Enter to change text. Drag a slide in the filmstrip to reorder it. Attach an .html or .pptx deck in chat to edit it here.</p>
+        <p class="empty-props">Click any item to edit its text, colors, font, or style. Double-click text to type right on the page. Hold Alt/Option and click to cycle through overlapping items.</p>
       `;
-      // The panel is rebuilt by the move; hand focus back so the button can be pressed again.
+
+      props.querySelectorAll<HTMLButtonElement>("[data-view-mode]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const nextMode = (btn.dataset.viewMode as CanvasMode) || "free";
+          if ((this.deck.mode ?? "free") === nextMode) return;
+          this.deck.mode = nextMode;
+          this.commit(nextMode === "slide" ? "Slide view" : "Page view");
+          this.fit();
+        });
+      });
+
+      props.querySelectorAll<HTMLButtonElement>("[data-page-preset]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const preset = PAGE_SIZE_PRESETS.find((p) => p.id === btn.dataset.pagePreset);
+          if (!preset) return;
+          this.current().width = preset.width;
+          this.current().height = preset.height;
+          this.deck.width = preset.width;
+          this.deck.height = preset.height;
+          this.commit(`${preset.label} layout`);
+          this.fit();
+        });
+      });
+
+      props.querySelector("#page-fit-content")?.addEventListener("click", () => {
+        const bounds = contentBounds(this.current(), size.width, size.height);
+        const pad = 48;
+        if (bounds.x < 0 || bounds.y < 0) {
+          const shiftX = bounds.x < 0 ? -bounds.x + pad : 0;
+          const shiftY = bounds.y < 0 ? -bounds.y + pad : 0;
+          this.current().components = this.current().components.map((c) => ({
+            ...c,
+            x: c.x + shiftX,
+            y: c.y + shiftY,
+          }));
+        }
+        const updated = contentBounds(this.current(), SLIDE_WIDTH, SLIDE_HEIGHT);
+        this.current().width = Math.max(640, Math.round(updated.width + pad));
+        this.current().height = Math.max(480, Math.round(updated.height + pad));
+        this.commit("Fitted page to content");
+        this.fit();
+      });
+
       const move = (id: string, by: number) =>
         props.querySelector(`#${id}`)?.addEventListener("click", () => {
           this.moveSlide(this.slideIndex, this.slideIndex + by);
@@ -1330,13 +1617,21 @@ export class SlideEditor {
         this.current().name = value;
         this.commit("Renamed slide");
       });
-      this.bindField("slide-bg", (value) => {
-        this.current().background = value;
-        this.commit("Slide fill");
-      }, "input");
+      this.bindColorControl({
+        id: "slide-bg",
+        label: "Background",
+        onPreview: (color) => {
+          this.current().background = color;
+          this.renderSlide();
+        },
+        onCommit: (color, label) => {
+          this.current().background = color;
+          this.commit(label);
+        },
+      });
       this.bindField("deck-name", (value) => {
         this.deck.title = value;
-        this.commit("Renamed deck");
+        this.commit("Renamed title");
       });
       props.querySelector("#slide-anim-clear")?.addEventListener("click", () =>
         this.clearAnimations(null, "Animations removed"),
@@ -1347,22 +1642,86 @@ export class SlideEditor {
     if (this.selectedIds.length > 1) {
       const group = this.selectedAll();
       const bounds = groupBounds(group);
+      const anyTextual = group.some((c) => isTextual(c));
+      const firstTextColor = group.find((c) => isTextual(c))?.color ?? "#111827";
+      const firstBg = group[0]?.background ?? "transparent";
+
       props.innerHTML = `
-        <h2>${group.length} layers</h2>
-        <div class="xywh">
-          ${numField("X", "group-x", bounds.x)}
-          ${numField("Y", "group-y", bounds.y)}
-        </div>
+        <h2>${group.length} items selected</h2>
         <div class="prop-row">
           <button class="btn" id="group-dup" type="button">Duplicate</button>
           <button class="btn" id="group-del" type="button">Delete</button>
+        </div>
+        <div class="field">
+          <label>Order on page</label>
+          <div class="btn-group">
+            <button class="btn sm" id="group-to-back" type="button">To back</button>
+            <button class="btn sm" id="group-backward" type="button">Backward</button>
+            <button class="btn sm" id="group-forward" type="button">Forward</button>
+            <button class="btn sm" id="group-to-front" type="button">To front</button>
+          </div>
+        </div>
+        ${
+          anyTextual
+            ? colorControlHtml({
+                id: "group-color",
+                label: "Text color",
+                value: firstTextColor,
+                swatches,
+                allowNone: false,
+              })
+            : ""
+        }
+        ${colorControlHtml({
+          id: "group-bg",
+          label: "Background",
+          value: firstBg,
+          swatches,
+          allowNone: true,
+        })}
+        <h2 class="props-sub">Position</h2>
+        <div class="xywh">
+          ${numField("Left", "group-x", bounds.x)}
+          ${numField("Top", "group-y", bounds.y)}
         </div>
         <h2 class="props-sub">Animation</h2>
         <button class="btn wide" id="group-steps" type="button">Appear one by one</button>
         ${group.some((c) => c.animation) ? `<button class="btn wide" id="group-anim-clear" type="button">Remove animations</button>` : ""}
         <p class="hint">One click each, top to bottom and left to right. Text inside a selected card appears with it.</p>
-        <p class="empty-props">Drag to move them together, arrow keys to nudge. Shift-click adds or removes a layer; click empty slide space to start over.</p>
       `;
+
+      props.querySelector("#group-to-back")?.addEventListener("click", () => this.moveLayerToEdge(false));
+      props.querySelector("#group-backward")?.addEventListener("click", () => this.nudgeLayer(-1));
+      props.querySelector("#group-forward")?.addEventListener("click", () => this.nudgeLayer(1));
+      props.querySelector("#group-to-front")?.addEventListener("click", () => this.moveLayerToEdge(true));
+      if (anyTextual) {
+        this.bindColorControl({
+          id: "group-color",
+          label: "Text color",
+          onPreview: (color) => {
+            for (const c of this.current().components) {
+              if (this.isSelected(c.id) && isTextual(c)) c.color = color;
+            }
+            this.renderSlide();
+          },
+          onCommit: (color, label) => {
+            this.mutateAll((c) => (isTextual(c) ? { color } : {}), label);
+          },
+        });
+      }
+      this.bindColorControl({
+        id: "group-bg",
+        label: "Background",
+        onPreview: (color) => {
+          for (const c of this.current().components) {
+            if (this.isSelected(c.id)) c.background = color;
+          }
+          this.renderSlide();
+        },
+        onCommit: (color, label) => {
+          this.mutateAll(() => ({ background: color }), label);
+        },
+      });
       props.querySelector("#group-steps")?.addEventListener("click", () => this.appearOneByOne());
       props.querySelector("#group-anim-clear")?.addEventListener("click", () =>
         this.clearAnimations(this.selectedIds, "Animations removed"),
@@ -1380,59 +1739,269 @@ export class SlideEditor {
       return;
     }
 
+    const overlaps = this.overlappingLayers(selected);
+    const parsedBorder = parseBorder(
+      selected.border,
+      selected.borderWidth,
+      selected.borderStyle,
+      selected.borderColor,
+    );
+    const activeShadowId = matchShadowPreset(selected.boxShadow);
+    const currentDecorations = new Set((selected.textDecoration ?? "").split(/\s+/).filter(Boolean));
+    const isBold = (selected.fontWeight ?? 400) >= 600;
+    const isItalic = selected.fontStyle === "italic";
+    const isUnderlined = currentDecorations.has("underline");
+    const isStruck = currentDecorations.has("line-through");
+    const currentFont = selected.fontFamily ?? "";
+    const hasCustomFont =
+      Boolean(currentFont) && !FONT_OPTIONS.some((option) => option.value === currentFont);
+    const opacityPct = Math.round((selected.opacity ?? 1) * 100);
+    const currentRadius = Math.round(selected.borderRadius ?? 0);
+    const currentPadding = Math.round(selected.padding ?? 0);
+    const currentMargin = Math.round(selected.margin ?? 0);
+    const currentLh = selected.lineHeight ?? 1.25;
+    const currentLs = Math.round(selected.letterSpacing ?? 0);
+
     props.innerHTML = `
-      <h2>${escape(selected.type)}</h2>
-      <div class="xywh">
-        ${numField("X", "prop-x", selected.x)}
-        ${numField("Y", "prop-y", selected.y)}
-        ${numField("W", "prop-w", selected.width)}
-        ${numField("H", "prop-h", selected.height)}
+      <h2>${escape(TYPE_LABELS[selected.type] ?? "Item")}</h2>
+      <div class="prop-row">
+        <button class="btn" id="prop-dup" type="button">Duplicate</button>
+        <button class="btn" id="prop-del" type="button">Delete</button>
       </div>
+      ${
+        overlaps.length > 1
+          ? `
+        <div class="field">
+          <label>Items at this spot</label>
+          <div class="overlap-stack">
+            ${overlaps
+              .map(
+                (item) => `
+              <button class="overlap-pill" type="button" data-overlap-id="${escape(item.id)}" data-active="${item.id === selected.id}">
+                <small>${escape(TYPE_LABELS[item.type] ?? "Item")}</small>
+                <span>${escape(item.name)}</span>
+              </button>`,
+              )
+              .join("")}
+          </div>
+        </div>`
+          : ""
+      }
       <div class="field"><label>Name</label><input id="prop-name" value="${escape(selected.name)}" /></div>
+      <div class="field">
+        <label>Order on page</label>
+        <div class="btn-group">
+          <button class="btn sm" id="prop-to-back" type="button" title="Send all the way to the back">To back</button>
+          <button class="btn sm" id="prop-backward" type="button" title="Move one step backward">Backward</button>
+          <button class="btn sm" id="prop-forward" type="button" title="Move one step forward">Forward</button>
+          <button class="btn sm" id="prop-to-front" type="button" title="Bring all the way to the front">To front</button>
+        </div>
+      </div>
+
       ${
         isTextual(selected)
           ? `
+        <h2 class="props-sub">Text &amp; Font</h2>
         ${
           selected.type === "input"
-            ? `<p class="hint">Typed into while presenting, and in the downloaded HTML. The value is saved with the deck.</p>
-        <div class="field"><label>Placeholder</label><input id="prop-placeholder" value="${escape(selected.placeholder ?? "")}" /></div>`
+            ? `<p class="hint">Can be typed into while presenting. What you type is saved with the page.</p>
+        <div class="field"><label>Hint text</label><input id="prop-placeholder" value="${escape(selected.placeholder ?? "")}" placeholder="Shown when empty…" /></div>`
             : ""
         }
-        <div class="field"><label>${selected.type === "input" ? "Value" : "Text"}</label><textarea id="prop-text">${escape(selected.text ?? "")}</textarea></div>
-        ${numField("Size", "prop-size", selected.fontSize ?? 32)}
-        <div class="field"><label>Color</label><input id="prop-color" type="color" value="${cssColorToHex(selected.color ?? "#111827")}" /></div>
-        <div class="field"><label>Align</label>
-          <select id="prop-align">
-            <option value="left" ${selected.textAlign === "left" ? "selected" : ""}>Left</option>
-            <option value="center" ${selected.textAlign === "center" ? "selected" : ""}>Center</option>
-            <option value="right" ${selected.textAlign === "right" ? "selected" : ""}>Right</option>
+        <div class="field"><label>${selected.type === "input" ? "Text value" : "Text"}</label><textarea id="prop-text">${escape(selected.text ?? "")}</textarea></div>
+        <div class="field">
+          <label>Font</label>
+          <select id="prop-font">
+            ${
+              hasCustomFont
+                ? `<option value="${escape(currentFont)}" selected>${escape(friendlyFontName(currentFont))}</option>`
+                : ""
+            }
+            ${FONT_OPTIONS.map(
+              (option) =>
+                `<option value="${escape(option.value)}" ${currentFont === option.value ? "selected" : ""}>${option.label}</option>`,
+            ).join("")}
+          </select>
+        </div>
+        <div class="field">
+          <label>Text size</label>
+          <div class="range-row">
+            <input id="prop-size-range" type="range" min="12" max="140" step="1" value="${Math.round(selected.fontSize ?? 32)}" />
+            <input id="prop-size" type="number" min="8" max="240" value="${Math.round(selected.fontSize ?? 32)}" />
+          </div>
+          <div class="btn-group">
+            ${TEXT_SIZE_PRESETS.map(
+              (preset) =>
+                `<button class="btn sm" type="button" data-font-size="${preset.size}" data-active="${Math.round(selected.fontSize ?? 32) === preset.size}">${preset.label}</button>`,
+            ).join("")}
+          </div>
+        </div>
+        <div class="field">
+          <label>Style</label>
+          <div class="btn-group">
+            <button class="btn sm" id="style-bold" type="button" data-active="${isBold}" title="Bold"><strong>B</strong></button>
+            <button class="btn sm" id="style-italic" type="button" data-active="${isItalic}" title="Italic"><em>I</em></button>
+            <button class="btn sm" id="style-underline" type="button" data-active="${isUnderlined}" title="Underline"><u>U</u></button>
+            <button class="btn sm" id="style-strike" type="button" data-active="${isStruck}" title="Strikethrough"><s>S</s></button>
+          </div>
+        </div>
+        <div class="field">
+          <label>Thickness</label>
+          <select id="prop-weight">
+            ${FONT_WEIGHT_OPTIONS.map(
+              (option) =>
+                `<option value="${option.value}" ${(selected.fontWeight ?? 400) === option.value ? "selected" : ""}>${option.label}</option>`,
+            ).join("")}
+          </select>
+        </div>
+        <div class="field">
+          <label>Alignment</label>
+          <div class="btn-group">
+            ${TEXT_ALIGN_OPTIONS.map(
+              (option) =>
+                `<button class="btn sm" type="button" data-align="${option.value}" data-active="${(selected.textAlign ?? "left") === option.value}">${option.label}</button>`,
+            ).join("")}
+          </div>
+        </div>
+        <div class="field">
+          <label>Line spacing</label>
+          <div class="btn-group">
+            ${LINE_SPACING_PRESETS.map(
+              (preset) =>
+                `<button class="btn sm" type="button" data-lh="${preset.value}" data-active="${Math.abs(currentLh - preset.value) < 0.08}">${preset.label}</button>`,
+            ).join("")}
+          </div>
+        </div>
+        <div class="field">
+          <label>Letter spacing</label>
+          <div class="btn-group">
+            ${LETTER_SPACING_PRESETS.map(
+              (preset) =>
+                `<button class="btn sm" type="button" data-ls="${preset.value}" data-active="${currentLs === preset.value}">${preset.label}</button>`,
+            ).join("")}
+          </div>
+        </div>
+        ${colorControlHtml({
+          id: "prop-color",
+          label: "Text color",
+          value: selected.color ?? "#111827",
+          swatches,
+          allowNone: false,
+        })}
+        `
+          : ""
+      }
+
+      ${
+        selected.type === "image"
+          ? `
+        <h2 class="props-sub">Picture</h2>
+        <button class="btn wide" id="prop-file" type="button">Choose picture from computer</button>
+        <div class="field"><label>Web link</label><input id="prop-src" value="${escape(selected.src && selected.src.startsWith("data:") ? "" : (selected.src ?? ""))}" placeholder="https://…" /></div>
+        <div class="field"><label>Picture fit</label>
+          <select id="prop-fit">
+            <option value="cover" ${selected.objectFit === "cover" ? "selected" : ""}>Fill area</option>
+            <option value="contain" ${selected.objectFit === "contain" ? "selected" : ""}>Show whole picture</option>
+            <option value="fill" ${selected.objectFit === "fill" ? "selected" : ""}>Stretch to fit</option>
           </select>
         </div>`
           : ""
       }
-      ${
-        selected.type === "image"
-          ? `
-        <div class="field"><label>Image URL</label><input id="prop-src" value="${escape(selected.src && selected.src.startsWith("data:") ? "" : (selected.src ?? ""))}" placeholder="https://…" /></div>
-        <div class="field"><label>Fit</label>
-          <select id="prop-fit">
-            <option value="cover" ${selected.objectFit === "cover" ? "selected" : ""}>Cover</option>
-            <option value="contain" ${selected.objectFit === "contain" ? "selected" : ""}>Contain</option>
-            <option value="fill" ${selected.objectFit === "fill" ? "selected" : ""}>Fill</option>
-          </select>
+
+      <h2 class="props-sub">Appearance &amp; Box</h2>
+      ${colorControlHtml({
+        id: "prop-bg",
+        label: "Background",
+        value: selected.background ?? "transparent",
+        swatches,
+        allowNone: true,
+      })}
+      <div class="field">
+        <label>Visibility (${opacityPct}%)</label>
+        <input id="prop-opacity" type="range" min="10" max="100" step="5" value="${opacityPct}" />
+      </div>
+      <div class="field">
+        <label>Corner rounding</label>
+        <div class="btn-group">
+          ${CORNER_PRESETS.map(
+            (preset) =>
+              `<button class="btn sm" type="button" data-radius="${preset.value}" data-active="${currentRadius === preset.value}">${preset.label}</button>`,
+          ).join("")}
         </div>
-        <button class="btn" id="prop-file" type="button">Replace image</button>`
-          : ""
-      }
+        <div class="range-row">
+          <input id="prop-radius-range" type="range" min="0" max="64" step="2" value="${Math.min(64, currentRadius)}" />
+          <input id="prop-radius" type="number" min="0" max="999" value="${currentRadius}" />
+        </div>
+      </div>
+      <div class="field">
+        <label>Outline</label>
+        <div class="btn-group">
+          ${OUTLINE_STYLE_OPTIONS.map(
+            (option) =>
+              `<button class="btn sm" type="button" data-border-style="${option.value}" data-active="${parsedBorder.style === option.value}">${option.label}</button>`,
+          ).join("")}
+        </div>
+      </div>
       ${
-        selected.type === "container" || selected.type === "html" || selected.type === "input"
+        parsedBorder.style !== "none"
           ? `
-        <div class="field"><label>Fill</label><input id="prop-bg" type="color" value="${cssColorToHex(selected.background ?? "#ffffff")}" /></div>
-        ${numField("Radius", "prop-radius", selected.borderRadius ?? 0)}`
+        <div class="field">
+          <label>Outline thickness</label>
+          <div class="btn-group">
+            ${OUTLINE_WIDTH_PRESETS.map(
+              (preset) =>
+                `<button class="btn sm" type="button" data-border-width="${preset.value}" data-active="${Math.round(parsedBorder.width || 2) === preset.value}">${preset.label}</button>`,
+            ).join("")}
+          </div>
+        </div>
+        ${colorControlHtml({
+          id: "prop-border-color",
+          label: "Outline color",
+          value: parsedBorder.color || "#d1d5db",
+          swatches,
+          allowNone: false,
+        })}
+        `
           : ""
       }
+      <div class="field">
+        <label>Shadow</label>
+        <div class="btn-group">
+          ${SHADOW_PRESETS.map(
+            (preset) =>
+              `<button class="btn sm" type="button" data-shadow="${preset.id}" data-active="${activeShadowId === preset.id}">${preset.label}</button>`,
+          ).join("")}
+        </div>
+      </div>
+      <div class="field">
+        <label>Inner margin</label>
+        <div class="btn-group">
+          ${PADDING_PRESETS.map(
+            (preset) =>
+              `<button class="btn sm" type="button" data-padding="${preset.value}" data-active="${currentPadding === preset.value}">${preset.label}</button>`,
+          ).join("")}
+        </div>
+      </div>
+      <div class="field">
+        <label>Outer spacing</label>
+        <div class="btn-group">
+          ${MARGIN_PRESETS.map(
+            (preset) =>
+              `<button class="btn sm" type="button" data-margin="${preset.value}" data-active="${currentMargin === preset.value}">${preset.label}</button>`,
+          ).join("")}
+        </div>
+      </div>
+
+      <h2 class="props-sub">Position &amp; Size</h2>
+      <div class="xywh">
+        ${numField("Left", "prop-x", selected.x)}
+        ${numField("Top", "prop-y", selected.y)}
+        ${numField("Width", "prop-w", selected.width)}
+        ${numField("Height", "prop-h", selected.height)}
+      </div>
+
       <h2 class="props-sub">Animation</h2>
-      <div class="field"><label>Effect</label>
+      <div class="field"><label>Entrance</label>
         <select id="anim-effect">
           <option value="" ${selected.animation ? "" : "selected"}>None</option>
           ${ANIMATION_EFFECTS.map(
@@ -1450,43 +2019,228 @@ export class SlideEditor {
             <option value="click" ${selected.animation.step ? "selected" : ""}>On click</option>
           </select>
         </div>
-        ${selected.animation.step ? numField("Click", "anim-step", selected.animation.step) : ""}
-        <p class="hint">Kept in the HTML and PPTX export. Press Play to preview.</p>`
+        ${selected.animation.step ? numField("Click order", "anim-step", selected.animation.step) : ""}
+        <p class="hint">Press Play at the top to preview.</p>`
           : ""
       }
     `;
 
-    const bindNum = (id: string, key: keyof SlideComponent) => {
+    // Bind quick actions & layer ordering
+    props.querySelector("#prop-dup")?.addEventListener("click", () => this.duplicate());
+    props.querySelector("#prop-del")?.addEventListener("click", () => this.removeSelected());
+    props.querySelector("#prop-to-back")?.addEventListener("click", () => this.moveLayerToEdge(false));
+    props.querySelector("#prop-backward")?.addEventListener("click", () => this.nudgeLayer(-1));
+    props.querySelector("#prop-forward")?.addEventListener("click", () => this.nudgeLayer(1));
+    props.querySelector("#prop-to-front")?.addEventListener("click", () => this.moveLayerToEdge(true));
+
+    // Bind "Items at this spot" switcher
+    props.querySelectorAll<HTMLButtonElement>("[data-overlap-id]").forEach((btn) => {
+      const id = btn.dataset.overlapId;
+      if (!id) return;
+      btn.addEventListener("pointerenter", () => this.setHovered(id));
+      btn.addEventListener("pointerleave", () => {
+        if (this.hoveredId === id) this.setHovered(null);
+      });
+      btn.addEventListener("click", () => {
+        this.selectedId = id;
+        this.setHovered(null);
+        this.renderOverlay();
+        this.renderLayers();
+        this.renderProps();
+      });
+    });
+
+    const bindNum = (id: string, key: keyof SlideComponent, label?: string) => {
       this.bindField(id, (value) => {
-        this.mutateSelected({ [key]: Number(value) } as Partial<SlideComponent>, undefined, true);
+        this.mutateSelected({ [key]: Number(value) } as Partial<SlideComponent>, label, true);
       });
     };
-    bindNum("prop-x", "x");
-    bindNum("prop-y", "y");
-    bindNum("prop-w", "width");
-    bindNum("prop-h", "height");
-    this.bindField("prop-name", (value) => this.mutateSelected({ name: value }));
-    this.bindField("prop-text", (value) => {
-      this.mutateSelected({ text: value }, "Edited text", false);
-      const node = this.textNode();
-      if (node) node.textContent = value;
+    bindNum("prop-x", "x", "Moved");
+    bindNum("prop-y", "y", "Moved");
+    bindNum("prop-w", "width", "Resized");
+    bindNum("prop-h", "height", "Resized");
+    this.bindField("prop-name", (value) => this.mutateSelected({ name: value }, "Renamed"));
+
+    if (isTextual(selected)) {
+      this.bindField("prop-text", (value) => {
+        this.mutateSelected({ text: value }, "Edited text", false);
+        const node = this.textNode();
+        if (node) node.textContent = value;
+      }, "input");
+      this.bindField("prop-placeholder", (value) => this.mutateSelected({ placeholder: value }, "Edited hint text"));
+      this.bindField("prop-font", (value) => {
+        this.mutateSelected({ fontFamily: value || undefined }, "Changed font");
+      });
+      this.bindField("prop-size-range", (value) => {
+        const num = Number(value);
+        const numInput = props.querySelector<HTMLInputElement>("#prop-size");
+        if (numInput) numInput.value = String(num);
+        this.previewSelected({ fontSize: num });
+      }, "input");
+      this.bindField("prop-size-range", (value) => {
+        this.mutateSelected({ fontSize: Number(value) }, "Text size");
+      }, "change");
+      bindNum("prop-size", "fontSize", "Text size");
+      props.querySelectorAll<HTMLButtonElement>("[data-font-size]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          this.mutateSelected({ fontSize: Number(btn.dataset.fontSize) }, "Text size");
+        });
+      });
+
+      props.querySelector("#style-bold")?.addEventListener("click", () => {
+        this.mutateSelected({ fontWeight: isBold ? 400 : 700 }, isBold ? "Regular text" : "Bold text");
+      });
+      props.querySelector("#style-italic")?.addEventListener("click", () => {
+        this.mutateSelected({ fontStyle: isItalic ? "normal" : "italic" }, isItalic ? "Upright text" : "Italic text");
+      });
+      const toggleDecoration = (token: "underline" | "line-through", label: string) => {
+        const next = new Set(currentDecorations);
+        if (next.has(token)) next.delete(token);
+        else next.add(token);
+        const value = [...next].join(" ") || "none";
+        this.mutateSelected({ textDecoration: value }, label);
+      };
+      props.querySelector("#style-underline")?.addEventListener("click", () =>
+        toggleDecoration("underline", "Underline"),
+      );
+      props.querySelector("#style-strike")?.addEventListener("click", () =>
+        toggleDecoration("line-through", "Strikethrough"),
+      );
+      this.bindField("prop-weight", (value) => {
+        this.mutateSelected({ fontWeight: Number(value) }, "Text thickness");
+      });
+      props.querySelectorAll<HTMLButtonElement>("[data-align]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          this.mutateSelected({ textAlign: btn.dataset.align as TextAlign }, "Text alignment");
+        });
+      });
+      props.querySelectorAll<HTMLButtonElement>("[data-lh]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          this.mutateSelected({ lineHeight: Number(btn.dataset.lh) }, "Line spacing");
+        });
+      });
+      props.querySelectorAll<HTMLButtonElement>("[data-ls]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          this.mutateSelected({ letterSpacing: Number(btn.dataset.ls) }, "Letter spacing");
+        });
+      });
+      this.bindColorControl({
+        id: "prop-color",
+        label: "Text color",
+        onPreview: (color) => this.previewSelected({ color }),
+        onCommit: (color, label) => this.mutateSelected({ color }, label),
+      });
+    }
+
+    if (selected.type === "image") {
+      this.bindField("prop-src", (value) => this.mutateSelected({ src: value }, "Picture link"));
+      this.bindField("prop-fit", (value) => {
+        this.mutateSelected({ objectFit: value as SlideComponent["objectFit"] }, "Picture fit");
+      });
+      props.querySelector("#prop-file")?.addEventListener("click", () => {
+        this.pendingImageId = selected.id;
+        this.el<HTMLInputElement>("file").click();
+      });
+    }
+
+    // Appearance & Box bindings
+    this.bindColorControl({
+      id: "prop-bg",
+      label: "Background",
+      onPreview: (color) => this.previewSelected({ background: color }),
+      onCommit: (color, label) => this.mutateSelected({ background: color }, label),
+    });
+
+    this.bindField("prop-opacity", (value) => {
+      this.previewSelected({ opacity: Number(value) / 100 });
     }, "input");
-    this.bindField("prop-placeholder", (value) => this.mutateSelected({ placeholder: value }, "Edited placeholder"));
-    bindNum("prop-size", "fontSize");
-    this.bindField("prop-color", (value) => this.mutateSelected({ color: value }), "input");
-    this.bindField("prop-align", (value) => {
-      this.mutateSelected({ textAlign: value as SlideComponent["textAlign"] });
+    this.bindField("prop-opacity", (value) => {
+      this.mutateSelected({ opacity: Number(value) / 100 }, "Visibility");
+    }, "change");
+
+    props.querySelectorAll<HTMLButtonElement>("[data-radius]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        this.mutateSelected({ borderRadius: Number(btn.dataset.radius) }, "Corner rounding");
+      });
     });
-    this.bindField("prop-src", (value) => this.mutateSelected({ src: value }, "Image URL"));
-    this.bindField("prop-fit", (value) => {
-      this.mutateSelected({ objectFit: value as SlideComponent["objectFit"] });
+    this.bindField("prop-radius-range", (value) => {
+      const num = Number(value);
+      const numInput = props.querySelector<HTMLInputElement>("#prop-radius");
+      if (numInput) numInput.value = String(num);
+      this.previewSelected({ borderRadius: num });
+    }, "input");
+    this.bindField("prop-radius-range", (value) => {
+      this.mutateSelected({ borderRadius: Number(value) }, "Corner rounding");
+    }, "change");
+    bindNum("prop-radius", "borderRadius", "Corner rounding");
+
+    const applyBorder = (next: { width?: number; style?: BorderStyle; color?: string }, label: string, preview = false) => {
+      const width = next.width ?? (parsedBorder.width > 0 ? parsedBorder.width : 2);
+      const style = next.style ?? parsedBorder.style;
+      const color = next.color ?? (parsedBorder.color || "#d1d5db");
+      const patch: Partial<SlideComponent> =
+        style === "none" || width <= 0
+          ? {
+              borderStyle: "none",
+              borderWidth: 0,
+              borderColor: color,
+              border: undefined,
+            }
+          : {
+              borderStyle: style,
+              borderWidth: width,
+              borderColor: color,
+              border: formatBorder(width, style, color),
+            };
+      if (preview) this.previewSelected(patch);
+      else this.mutateSelected(patch, label);
+    };
+
+    props.querySelectorAll<HTMLButtonElement>("[data-border-style]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const style = (btn.dataset.borderStyle as BorderStyle) || "none";
+        applyBorder(
+          {
+            style,
+            width: style === "none" ? 0 : parsedBorder.width > 0 ? parsedBorder.width : 2,
+          },
+          style === "none" ? "Removed outline" : "Outline style",
+        );
+      });
     });
-    this.bindField("prop-bg", (value) => this.mutateSelected({ background: value }), "input");
-    bindNum("prop-radius", "borderRadius");
-    props.querySelector("#prop-file")?.addEventListener("click", () => {
-      this.pendingImageId = selected.id;
-      this.el<HTMLInputElement>("file").click();
+    props.querySelectorAll<HTMLButtonElement>("[data-border-width]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        applyBorder({ width: Number(btn.dataset.borderWidth) }, "Outline thickness");
+      });
     });
+    if (parsedBorder.style !== "none") {
+      this.bindColorControl({
+        id: "prop-border-color",
+        label: "Outline color",
+        onPreview: (color) => applyBorder({ color }, "Outline color", true),
+        onCommit: (color, label) => applyBorder({ color }, label, false),
+      });
+    }
+
+    props.querySelectorAll<HTMLButtonElement>("[data-shadow]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const preset = SHADOW_PRESETS.find((p) => p.id === btn.dataset.shadow);
+        if (!preset) return;
+        this.mutateSelected({ boxShadow: preset.value || undefined }, `${preset.label} shadow`);
+      });
+    });
+
+    props.querySelectorAll<HTMLButtonElement>("[data-padding]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        this.mutateSelected({ padding: Number(btn.dataset.padding) }, "Inner margin");
+      });
+    });
+    props.querySelectorAll<HTMLButtonElement>("[data-margin]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        this.mutateSelected({ margin: Number(btn.dataset.margin) }, "Outer spacing");
+      });
+    });
+
     this.bindField("anim-effect", (value) => {
       const current = selected.animation;
       this.mutateSelected(
@@ -1615,7 +2369,9 @@ export class SlideEditor {
       "prop-name": selected.name,
       "prop-text": selected.text,
       "prop-size": selected.fontSize != null ? String(Math.round(selected.fontSize)) : undefined,
+      "prop-size-range": selected.fontSize != null ? String(Math.round(selected.fontSize)) : undefined,
       "prop-radius": selected.borderRadius != null ? String(Math.round(selected.borderRadius)) : undefined,
+      "prop-radius-range": selected.borderRadius != null ? String(Math.min(64, Math.round(selected.borderRadius))) : undefined,
     };
     for (const [id, value] of Object.entries(values)) {
       const field = this.root.querySelector<HTMLInputElement | HTMLTextAreaElement>(`#${id}`);
@@ -1628,6 +2384,169 @@ export class SlideEditor {
     const field = this.root.querySelector<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>(`#${id}`);
     field?.addEventListener(eventName, () => apply(field.value));
   }
+}
+
+const TYPE_LABELS: Record<SlideComponent["type"], string> = {
+  text: "Text",
+  container: "Box",
+  image: "Picture",
+  input: "Fill-in box",
+  html: "Content block",
+};
+
+const PAGE_SIZE_PRESETS = [
+  { id: "wide", label: "Widescreen", width: 1920, height: 1080 },
+  { id: "standard", label: "Standard", width: 1440, height: 1080 },
+  { id: "square", label: "Square", width: 1080, height: 1080 },
+  { id: "vertical", label: "Vertical page", width: 1080, height: 1440 },
+] as const;
+
+const FONT_OPTIONS = [
+  { label: "Modern Sans", value: "Inter, system-ui, sans-serif" },
+  { label: "Clean System", value: "system-ui, -apple-system, sans-serif" },
+  { label: "Classic Sans", value: "'Helvetica Neue', Arial, sans-serif" },
+  { label: "Editorial Serif", value: "Georgia, 'Times New Roman', serif" },
+  { label: "Book Serif", value: "Garamond, 'Palatino Linotype', serif" },
+  { label: "Typewriter", value: "'JetBrains Mono', ui-monospace, monospace" },
+] as const;
+
+const TEXT_SIZE_PRESETS = [
+  { label: "Small", size: 18 },
+  { label: "Body", size: 24 },
+  { label: "Subheading", size: 36 },
+  { label: "Title", size: 52 },
+  { label: "Headline", size: 72 },
+] as const;
+
+const FONT_WEIGHT_OPTIONS = [
+  { label: "Light", value: 300 },
+  { label: "Regular", value: 400 },
+  { label: "Medium", value: 500 },
+  { label: "Semi-bold", value: 600 },
+  { label: "Bold", value: 700 },
+  { label: "Heavy", value: 800 },
+] as const;
+
+const TEXT_ALIGN_OPTIONS: Array<{ label: string; value: TextAlign }> = [
+  { label: "Left", value: "left" },
+  { label: "Center", value: "center" },
+  { label: "Right", value: "right" },
+  { label: "Justify", value: "justify" },
+];
+
+const LINE_SPACING_PRESETS = [
+  { label: "Tight", value: 1.05 },
+  { label: "Normal", value: 1.25 },
+  { label: "Relaxed", value: 1.5 },
+  { label: "Airy", value: 1.8 },
+] as const;
+
+const LETTER_SPACING_PRESETS = [
+  { label: "Tight", value: -1 },
+  { label: "Normal", value: 0 },
+  { label: "Wide", value: 2 },
+  { label: "Spacious", value: 6 },
+] as const;
+
+const CORNER_PRESETS = [
+  { label: "Sharp", value: 0 },
+  { label: "Soft", value: 8 },
+  { label: "Round", value: 20 },
+  { label: "Pill", value: 999 },
+] as const;
+
+const OUTLINE_STYLE_OPTIONS: Array<{ label: string; value: BorderStyle }> = [
+  { label: "None", value: "none" },
+  { label: "Solid", value: "solid" },
+  { label: "Dashed", value: "dashed" },
+  { label: "Dotted", value: "dotted" },
+];
+
+const OUTLINE_WIDTH_PRESETS = [
+  { label: "Thin", value: 1 },
+  { label: "Medium", value: 2 },
+  { label: "Thick", value: 4 },
+  { label: "Bold", value: 8 },
+] as const;
+
+const SHADOW_PRESETS = [
+  { id: "none", label: "None", value: "" },
+  { id: "soft", label: "Soft", value: "0 4px 14px rgba(15, 23, 42, 0.08)" },
+  { id: "medium", label: "Medium", value: "0 12px 28px rgba(15, 23, 42, 0.16)" },
+  { id: "strong", label: "Strong", value: "0 24px 48px rgba(15, 23, 42, 0.28)" },
+  { id: "glow", label: "Glow", value: "0 0 28px rgba(68, 105, 252, 0.35)" },
+] as const;
+
+const PADDING_PRESETS = [
+  { label: "None", value: 0 },
+  { label: "Small", value: 12 },
+  { label: "Medium", value: 24 },
+  { label: "Large", value: 40 },
+] as const;
+
+const MARGIN_PRESETS = [
+  { label: "None", value: 0 },
+  { label: "Small", value: 8 },
+  { label: "Medium", value: 16 },
+  { label: "Large", value: 32 },
+] as const;
+
+function matchShadowPreset(boxShadow: string | undefined): string {
+  const raw = (boxShadow ?? "").trim();
+  if (!raw || raw === "none") return "none";
+  const exact = SHADOW_PRESETS.find((preset) => preset.value === raw);
+  if (exact) return exact.id;
+  return "medium";
+}
+
+function friendlyFontName(fontFamily: string): string {
+  const first = (fontFamily.split(",")[0] ?? "").replace(/['"]/g, "").trim();
+  return first ? `Document font (${first})` : "Default";
+}
+
+function colorControlHtml(opts: {
+  id: string;
+  label: string;
+  value: string | undefined;
+  swatches: string[];
+  allowNone: boolean;
+}): string {
+  const none = isTransparent(opts.value);
+  const hex = none ? "#ffffff" : cssColorToHex(opts.value ?? "#ffffff");
+  const hasEyeDropper = typeof window !== "undefined" && "EyeDropper" in window;
+  return `
+    <div class="field">
+      <label>${opts.label}</label>
+      <div class="color-field">
+        <input id="${opts.id}" type="color" value="${hex}" title="Choose ${opts.label.toLowerCase()}" />
+        ${
+          hasEyeDropper
+            ? `<button class="btn icon sm" id="${opts.id}-pick" type="button" title="Pick a color from the screen" aria-label="Pick a color from the screen">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m2 22 1-1h3l9-9" /><path d="M3 21v-3l9-9" /><path d="m15 6 3.4-3.4a2.1 2.1 0 1 1 3 3L18 9l-3-3Z" /></svg>
+          </button>`
+            : ""
+        }
+        ${
+          opts.allowNone
+            ? `<button class="btn sm" id="${opts.id}-none" type="button" data-active="${none}" title="No color">None</button>`
+            : ""
+        }
+      </div>
+      <div class="swatch-row">
+        ${
+          opts.allowNone
+            ? `<button class="swatch none" type="button" data-swatch-for="${opts.id}" data-color="transparent" data-active="${none}" title="No fill" aria-label="No fill"></button>`
+            : ""
+        }
+        ${opts.swatches
+          .map(
+            (swatch) =>
+              `<button class="swatch" type="button" data-swatch-for="${opts.id}" data-color="${swatch}" data-active="${!none && hex.toLowerCase() === swatch.toLowerCase()}" style="background:${swatch}" title="Use color" aria-label="Color swatch"></button>`,
+          )
+          .join("")}
+      </div>
+    </div>
+  `;
 }
 
 const EFFECT_LABELS: Record<AnimationEffect, string> = {
@@ -1654,8 +2573,8 @@ function readingOrder(items: SlideComponent[]): SlideComponent[] {
 }
 
 function describeAnimation(anim: LayerAnimation): string {
-  const when = anim.step ? `build step ${anim.step}` : anim.delay ? `after ${anim.delay} ms` : "with the slide";
-  return `${anim.effect.replace("-", " ")} · ${anim.duration} ms · ${when}`;
+  const when = anim.step ? `click ${anim.step}` : "with the slide";
+  return `${EFFECT_LABELS[anim.effect] ?? anim.effect} (${when})`;
 }
 
 function intersects(

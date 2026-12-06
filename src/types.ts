@@ -3,9 +3,11 @@ export const SLIDE_HEIGHT = 1080;
 
 /** `input` is a field the audience-facing deck lets you type into (presenter mode and the exported file). */
 export type ComponentType = "text" | "image" | "container" | "html" | "input";
-export type TextAlign = "left" | "center" | "right";
+export type TextAlign = "left" | "center" | "right" | "justify";
 export type ObjectFit = "cover" | "contain" | "fill";
 export type DeckSource = "sample" | "user" | "agent";
+export type CanvasMode = "free" | "slide";
+export type BorderStyle = "none" | "solid" | "dashed" | "dotted";
 
 export type SlideComponent = {
   id: string;
@@ -23,6 +25,8 @@ export type SlideComponent = {
   fontSize?: number;
   fontWeight?: number;
   fontFamily?: string;
+  fontStyle?: "normal" | "italic";
+  textDecoration?: "none" | "underline" | "line-through" | "underline line-through" | string;
   color?: string;
   textAlign?: TextAlign;
   lineHeight?: number;
@@ -35,7 +39,12 @@ export type SlideComponent = {
   background?: string;
   borderRadius?: number;
   border?: string;
+  borderWidth?: number;
+  borderStyle?: BorderStyle;
+  borderColor?: string;
   padding?: number;
+  margin?: number;
+  boxShadow?: string;
   html?: string;
 };
 
@@ -63,6 +72,8 @@ export type Slide = {
   id: string;
   name: string;
   background: string;
+  width?: number;
+  height?: number;
   components: SlideComponent[];
 };
 
@@ -71,8 +82,10 @@ export type Deck = {
    *  no global "current deck", so sessions never see each other's work. */
   id?: string;
   title: string;
-  width: typeof SLIDE_WIDTH;
-  height: typeof SLIDE_HEIGHT;
+  width: number;
+  height: number;
+  /** `free` (default) allows unboxed, arbitrary HTML sizing and overflow; `slide` clips to slide bounds. */
+  mode?: CanvasMode;
   slides: Slide[];
   source: DeckSource;
   updatedAt: string;
@@ -188,21 +201,77 @@ export function emptyDeck(title = "Untitled deck"): Deck {
     title,
     width: SLIDE_WIDTH,
     height: SLIDE_HEIGHT,
+    mode: "free",
     slides: [emptySlide("Slide 1")],
     source: "user",
     updatedAt: new Date().toISOString(),
   };
 }
 
-export function clampComponent(component: SlideComponent): SlideComponent {
-  const width = Math.max(24, Math.min(component.width, SLIDE_WIDTH));
-  const height = Math.max(24, Math.min(component.height, SLIDE_HEIGHT));
+export function slideSize(deck: Deck, slide?: Slide): { width: number; height: number } {
+  const width = Math.max(64, Math.round(slide?.width || deck.width || SLIDE_WIDTH));
+  const height = Math.max(64, Math.round(slide?.height || deck.height || SLIDE_HEIGHT));
+  return { width, height };
+}
+
+export function contentBounds(
+  slide: Slide,
+  baseWidth = SLIDE_WIDTH,
+  baseHeight = SLIDE_HEIGHT,
+): { x: number; y: number; width: number; height: number } {
+  const w = Math.max(64, slide.width || baseWidth);
+  const h = Math.max(64, slide.height || baseHeight);
+  if (!slide.components.length) {
+    return { x: 0, y: 0, width: w, height: h };
+  }
+  let minX = 0;
+  let minY = 0;
+  let maxX = w;
+  let maxY = h;
+  for (const c of slide.components) {
+    minX = Math.min(minX, c.x);
+    minY = Math.min(minY, c.y);
+    maxX = Math.max(maxX, c.x + c.width);
+    maxY = Math.max(maxY, c.y + c.height);
+  }
+  return {
+    x: minX,
+    y: minY,
+    width: Math.max(64, maxX - minX),
+    height: Math.max(64, maxY - minY),
+  };
+}
+
+export type ClampOptions = boolean | { boxed?: boolean; maxWidth?: number; maxHeight?: number };
+
+/**
+ * Normalizes a component's size and opacity.
+ * By default (`boxed = false`), components are unboxed so arbitrary HTML layouts
+ * and overflowing elements are never forcibly clipped into 1920×1080.
+ * When `options === true` or `options.boxed === true`, coordinates and dimensions
+ * are clamped to the slide bounds.
+ */
+export function clampComponent(component: SlideComponent, options?: ClampOptions): SlideComponent {
+  const boxed = typeof options === "boolean" ? options : Boolean(options?.boxed);
+  const maxWidth = (typeof options === "object" && options?.maxWidth) || SLIDE_WIDTH;
+  const maxHeight = (typeof options === "object" && options?.maxHeight) || SLIDE_HEIGHT;
+  const opacity = Math.max(0, Math.min(Number.isFinite(component.opacity) ? component.opacity : 1, 1));
+  if (!boxed) {
+    return {
+      ...component,
+      width: Math.max(8, component.width),
+      height: Math.max(4, component.height),
+      opacity,
+    };
+  }
+  const width = Math.max(24, Math.min(component.width, maxWidth));
+  const height = Math.max(24, Math.min(component.height, maxHeight));
   return {
     ...component,
     width,
     height,
-    x: Math.max(0, Math.min(component.x, SLIDE_WIDTH - width)),
-    y: Math.max(0, Math.min(component.y, SLIDE_HEIGHT - height)),
-    opacity: Math.max(0, Math.min(component.opacity, 1)),
+    x: Math.max(0, Math.min(component.x, maxWidth - width)),
+    y: Math.max(0, Math.min(component.y, maxHeight - height)),
+    opacity,
   };
 }

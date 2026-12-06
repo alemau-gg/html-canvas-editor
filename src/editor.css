@@ -241,7 +241,7 @@ button.btn.ghost:hover {
 
 #app {
   --rail-w: 176px;
-  --props-w: 224px;
+  --props-w: 272px;
 }
 
 .workspace {
@@ -479,7 +479,7 @@ button.btn.ghost:hover {
 }
 
 #app[data-props="compact"] {
-  --props-w: 196px;
+  --props-w: 228px;
 }
 #app[data-props="hidden"] {
   --props-w: 0px;
@@ -1091,4 +1091,304 @@ button.btn:disabled {
   color: var(--muted);
   font-size: 13px;
   line-height: 1.5;
+}
+
+
+/* Topbar zoom & mode controls */
+.zoom-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.zoom-controls #fit-btn {
+  min-width: 48px;
+  padding: 0 6px;
+  font-variant-numeric: tabular-nums;
+}
+
+#mode-btn[data-mode="slide"] {
+  background: var(--accent-soft);
+  color: var(--text);
+  border-color: color-mix(in srgb, var(--accent) 40%, transparent);
+}
+
+/* Unboxed Free Canvas mode vs Slide Frame mode */
+#slide[data-mode="free"] {
+  overflow: visible;
+  outline: 1px dashed color-mix(in srgb, var(--line-hover) 65%, transparent);
+  outline-offset: 0;
+}
+
+#slide[data-mode="slide"] {
+  overflow: hidden;
+}
+
+/* Hover outline & badge on canvas */
+.hover-box {
+  position: absolute;
+  border: 1.5px solid color-mix(in srgb, var(--accent) 75%, transparent);
+  border-radius: 2px;
+  pointer-events: none;
+  z-index: 2;
+}
+
+.hover-label {
+  position: absolute;
+  left: -1px;
+  top: -22px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: var(--accent);
+  color: var(--on-accent);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.2;
+  white-space: nowrap;
+  pointer-events: none;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.25);
+}
+
+/* Layer hover highlight in rail */
+.layer[data-hovered="true"]:not([data-active="true"]) {
+  background: var(--panel-2);
+}
+
+/* Inspector rich controls */
+.props-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 0 6px;
+  margin-bottom: 8px;
+}
+
+.props-header h2 {
+  margin: 0;
+  padding: 0;
+}
+
+.props-badge {
+  font-size: 11px;
+  color: var(--muted);
+  background: var(--panel-2);
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-variant-numeric: tabular-nums;
+}
+
+.prop-grid-2 {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+
+.prop-grid-3 {
+  display: grid;
+  grid-template-columns: 1fr 1fr 1fr;
+  gap: 6px;
+}
+
+.btn-group {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: 1fr;
+  gap: 4px;
+  padding: 0 6px;
+  margin-bottom: 10px;
+}
+
+.btn-group button,
+.toggle-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 28px;
+  padding: 0 6px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-sm);
+  background: var(--panel);
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.btn-group button:hover,
+.toggle-btn:hover {
+  background: var(--panel-2);
+  color: var(--text);
+  border-color: var(--line-hover);
+}
+
+.btn-group button[aria-pressed="true"],
+.toggle-btn[aria-pressed="true"] {
+  background: var(--accent-soft);
+  color: var(--text);
+  border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+}
+
+.btn-group button svg {
+  width: 14px;
+  height: 14px;
+}
+
+/* Color control: native picker + hex/css text input + eyedropper + clear */
+.color-field {
+  display: grid;
+  gap: 6px;
+  margin-bottom: 10px;
+  padding: 0 6px;
+}
+
+.color-field > label {
+  color: var(--muted);
+  font-size: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.color-row {
+  display: grid;
+  grid-template-columns: 32px minmax(0, 1fr) auto auto;
+  gap: 4px;
+  align-items: center;
+}
+
+.color-row input[type="color"] {
+  width: 32px;
+  height: 30px;
+  padding: 2px;
+  cursor: pointer;
+}
+
+.color-row input[type="text"] {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12px;
+}
+
+.color-row .icon-sm {
+  width: 28px;
+  height: 30px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-sm);
+  background: var(--panel);
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.color-row .icon-sm:hover {
+  background: var(--panel-2);
+  color: var(--text);
+  border-color: var(--line-hover);
+}
+
+.color-row .icon-sm[aria-pressed="true"] {
+  background: var(--accent-soft);
+  color: var(--text);
+  border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+}
+
+.swatch-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.swatch {
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border-radius: 4px;
+  border: 1px solid var(--line-strong);
+  cursor: pointer;
+  transition: transform 100ms ease, border-color 100ms ease;
+}
+
+.swatch:hover {
+  transform: scale(1.12);
+  border-color: var(--text);
+}
+
+.swatch[data-active="true"] {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+.swatch.transparent {
+  background-image:
+    linear-gradient(45deg, #ccc 25%, transparent 25%),
+    linear-gradient(-45deg, #ccc 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, #ccc 75%),
+    linear-gradient(-45deg, transparent 75%, #ccc 75%);
+  background-size: 8px 8px;
+  background-position: 0 0, 0 4px, 4px -4px, -4px 0;
+  background-color: #fff;
+}
+
+/* Range + number row (e.g. Opacity) */
+.range-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 58px;
+  gap: 6px;
+  align-items: center;
+}
+
+.props input[type="range"] {
+  padding: 0;
+  height: 20px;
+  accent-color: var(--accent);
+  background: transparent;
+  border: 0;
+}
+
+/* Overlapping elements switcher in inspector */
+.overlap-stack {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 0 6px;
+  margin-bottom: 10px;
+}
+
+.overlap-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  height: 24px;
+  padding: 0 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  background: var(--panel);
+  color: var(--muted);
+  font-size: 11px;
+  cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.overlap-pill:hover {
+  background: var(--panel-2);
+  color: var(--text);
+}
+
+.overlap-pill[data-active="true"] {
+  background: var(--accent-soft);
+  color: var(--text);
+  border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+}
+
+.overlap-pill small {
+  text-transform: uppercase;
+  font-size: 9px;
+  color: var(--faint);
 }

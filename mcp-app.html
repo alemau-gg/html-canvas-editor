@@ -19,7 +19,19 @@
           <span id="status">Loading…</span>
         </div>
         <div class="topbar-actions">
-          <button class="btn ghost" id="fit-btn" type="button">Fit</button>
+          <button class="btn icon ghost" id="undo-btn" type="button" title="Undo (⌘Z)" aria-label="Undo" disabled>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 14 4 9l5-5" /><path d="M4 9h10.5a5.5 5.5 0 0 1 5.5 5.5v0a5.5 5.5 0 0 1-5.5 5.5H11" /></svg>
+          </button>
+          <button class="btn icon ghost" id="redo-btn" type="button" title="Redo (⇧⌘Z)" aria-label="Redo" disabled>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 14 5-5-5-5" /><path d="M20 9H9.5A5.5 5.5 0 0 0 4 14.5v0A5.5 5.5 0 0 0 9.5 20H13" /></svg>
+          </button>
+          <span class="sep"></span>
+          <div class="zoom-controls" role="group" aria-label="Canvas zoom">
+            <button class="btn icon ghost" id="zoom-out-btn" type="button" title="Zoom out" aria-label="Zoom out">−</button>
+            <button class="btn ghost" id="fit-btn" type="button" title="Fit to window">Fit</button>
+            <button class="btn icon ghost" id="zoom-in-btn" type="button" title="Zoom in" aria-label="Zoom in">+</button>
+          </div>
+          <button class="btn ghost" id="mode-btn" type="button" title="Switch between open Page view and fixed Slide view">Page view</button>
           <button class="btn ghost" id="reset-btn" type="button">Reset</button>
           <span class="sep"></span>
           <button class="btn play" id="play-btn" type="button" title="Play this slide's animations" aria-label="Play animations">

@@ -28,6 +28,7 @@ const deckSchema = z.object({
   title: z.string(),
   width: z.number(),
   height: z.number(),
+  mode: z.enum(["free", "slide"]).optional(),
   source: z.enum(["sample", "user", "agent"]).optional(),
   updatedAt: z.string().optional(),
   rawHtml: z.string().optional(),
@@ -47,7 +48,7 @@ const fileSchema = z
     base64: z.string(),
     size: z.number().optional(),
   })
-  .describe("The slide deck the user attached in chat, .html or .pptx. Always use this for attachments (reference the attached file here).")
+  .describe("The HTML or slide deck file the user attached in chat, .html or .pptx. Always use this for attachments (reference the attached file here).")
   .meta({ format: "file" });
 
 type FileInput = z.infer<typeof fileSchema>;
@@ -57,7 +58,7 @@ const deckIdSchema = z
   .describe("Deck id returned by open_slide_canvas (also shown in its result as `deckId`).");
 
 function looksLikeHtml(text: string): boolean {
-  return /<\s*(!doctype|html|body|section|div|h1|p)\b/i.test(text);
+  return /<\s*(!doctype|html|body|section|main|article|header|footer|div|h[1-6]|p|span|svg|table)\b/i.test(text);
 }
 
 type Source = { kind: "html"; html: string; fallbackTitle?: string } | { kind: "pptx"; bytes: Uint8Array; fallbackTitle?: string };
@@ -72,7 +73,7 @@ function decodeFile(file: FileInput): Source {
   }
   const html = Buffer.from(bytes).toString("utf8");
   if (!looksLikeHtml(html)) {
-    throw new Error(`${file.fileName} does not look like HTML or PowerPoint (${file.mimeType}). Attach an .html or .pptx deck.`);
+    throw new Error(`${file.fileName} does not look like HTML or PowerPoint (${file.mimeType}). Attach an .html or .pptx file.`);
   }
   return { kind: "html", html, fallbackTitle };
 }
@@ -118,7 +119,7 @@ function looksLikeFileReference(value: string): boolean {
   if (trimmed.includes("<")) return false;
   return (
     trimmed.length < 400 &&
-    (/^(\/mnt\/data\/|attachment\/\/|file:\/\/|https?:\/\/)/i.test(trimmed) || /\.(html?|pptx?)$/i.test(trimmed))
+    (/^(\/mnt\/data\/|attachment\/\/|file:\/\/|https?:\/\/|)/i.test(trimmed) && /\.(html?|pptx?)$/i.test(trimmed))
   );
 }
 
@@ -181,8 +182,8 @@ export function createServer(baseUrl = ""): McpServer {
     { name: "langdock-slide-canvas", version: "0.2.0" },
     {
       instructions: [
-        "Slide canvas: a Figma-like editor for 16:9 slides that the user edits directly, without prompting you for each change. It opens HTML decks and PowerPoint (.pptx) files alike, and exports either format.",
-        "Use open_slide_canvas whenever the user wants to see, edit, or start slides. If they attached an .html or .pptx file, pass it in the `file` parameter directly; never read the file or paste its path into `html`.",
+        "HTML & slide canvas: a Figma-like visual editor for arbitrary HTML documents, layouts, and 16:9 slide decks that the user edits directly, without prompting you for each change. It opens HTML pages, slide decks, and PowerPoint (.pptx) files alike, and exports either format.",
+        "Use open_slide_canvas whenever the user wants to see, edit, or start HTML layouts or slides. If they attached an .html or .pptx file, pass it in the `file` parameter directly; never read the file or paste its path into `html`.",
         "The canvas persists its own edits. Only call export_slides_html (HTML) or export_slides_pptx (PowerPoint) when the user asks for the file or a download; both need the deckId from open_slide_canvas.",
         "Do not call save_deck; the canvas UI does that.",
       ].join(" "),
@@ -193,11 +194,11 @@ export function createServer(baseUrl = ""): McpServer {
     server,
     "open_slide_canvas",
     {
-      title: "Open slide canvas",
+      title: "Open HTML / slide canvas",
       description: [
-        "Open the interactive 16:9 slide canvas for the user. This is the only tool needed to start or continue editing; do not read or inspect the file first.",
+        "Open the interactive HTML and slide canvas for the user. This is the only tool needed to start or continue editing; do not read or inspect the file first.",
         "If the user attached an .html or .pptx file, pass it in `file` (the canvas opens with it loaded and every text/image/frame editable; the format does not matter).",
-        "Use `html` only for markup you wrote yourself. Pass `deckId` to reopen a deck from earlier in the conversation. With no input, opens a blank deck.",
+        "Use `html` only for markup you wrote yourself. Pass `deckId` to reopen a deck from earlier in the conversation. With no input, opens a blank canvas.",
       ].join(" "),
       inputSchema: {
         file: fileSchema.optional(),
@@ -263,7 +264,7 @@ export function createServer(baseUrl = ""): McpServer {
     {
       title: "Export slides as HTML",
       description: [
-        "Return the deck as presentable, self-contained 16:9 HTML. Use only when the user asks for the HTML, the file, or a download.",
+        "Return the deck as presentable, self-contained HTML. Use only when the user asks for the HTML, the file, or a download.",
         "The result includes a resource link; read it to hand the user the file as an attachment.",
       ].join(" "),
       inputSchema: { deckId: deckIdSchema },
