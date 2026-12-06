@@ -1,9 +1,11 @@
+import { parseBorder, resolveComponentBorder } from "./color.ts";
 import type { Deck, Slide, SlideComponent, TextAlign } from "./types.ts";
 import {
   SLIDE_HEIGHT,
   SLIDE_WIDTH,
   emptyDeck,
   emptySlide,
+  slideSize,
   uid,
 } from "./types.ts";
 
@@ -41,6 +43,8 @@ function textCss(component: SlideComponent): string {
     `font-size:${component.fontSize ?? 32}px`,
     `font-weight:${component.fontWeight ?? 500}`,
     `font-family:${component.fontFamily ?? "Inter, system-ui, sans-serif"}`,
+    component.fontStyle && component.fontStyle !== "normal" ? `font-style:${component.fontStyle}` : "",
+    component.textDecoration && component.textDecoration !== "none" ? `text-decoration:${component.textDecoration}` : "",
     `color:${component.color ?? "#111827"}`,
     `text-align:${component.textAlign ?? "left"}`,
     `line-height:${component.lineHeight ?? 1.25}`,
@@ -52,6 +56,7 @@ function textCss(component: SlideComponent): string {
 }
 
 function cssSize(component: SlideComponent): string {
+  const border = resolveComponentBorder(component);
   return [
     `position:absolute`,
     `left:${component.x}px`,
@@ -63,8 +68,10 @@ function cssSize(component: SlideComponent): string {
       ? `border-radius:${component.borderRadius}px`
       : "",
     component.background ? `background:${component.background}` : "",
-    component.border ? `border:${component.border}` : "",
+    border ? `border:${border}` : "",
     component.padding != null ? `padding:${component.padding}px` : "",
+    component.margin != null ? `margin:${component.margin}px` : "",
+    component.boxShadow ? `box-shadow:${component.boxShadow}` : "",
     `box-sizing:border-box`,
     // Text spills rather than disappears when a viewer's font metrics differ
     // by a hair from where the layer was measured; the editor does the same.
@@ -104,7 +111,9 @@ function renderComponent(component: SlideComponent): string {
   return `<div ${common}></div>`;
 }
 
-function renderSlide(slide: Slide, index: number): string {
+function renderSlide(slide: Slide, index: number, deck: Deck): string {
+  const { width, height } = slideSize(deck, slide);
+  const overflow = deck.mode === "slide" ? "hidden" : "visible";
   // Build steps: the presentation script reveals these on click, in order.
   const body = slide.components
     .map((component) => {
@@ -113,7 +122,7 @@ function renderSlide(slide: Slide, index: number): string {
       return step ? html.replace("<div data-component=", `<div data-step="${step}" data-component=`) : html;
     })
     .join("\n");
-  return `<section class="slide" data-slide="${slide.id}" data-name="${escapeHtml(slide.name)}" style="width:${SLIDE_WIDTH}px;height:${SLIDE_HEIGHT}px;background:${escapeHtml(slide.background)}">
+  return `<section class="slide" data-slide="${slide.id}" data-name="${escapeHtml(slide.name)}" style="width:${width}px;height:${height}px;background:${escapeHtml(slide.background)};overflow:${overflow}">
 ${body}
 </section><!-- slide ${index + 1} -->`;
 }
@@ -163,19 +172,6 @@ function animationCss(deck: Deck): string {
   `;
 }
 
-/**
- * Presentation chrome: one slide at a time, scaled to the window, keyboard /
- * click / swipe navigation, click-revealed build steps, an overview grid on
- * Esc, the slide number in the URL hash. Print gets every slide on its own
- * page. Kept dependency-free and small so the file stays a plain HTML deck.
- *
- * Input fields are typed into right in the file. While one has focus, keys
- * and clicks are its own and never change the slide. What is typed is kept
- * in localStorage (per file path and export, so a newer export is not
- * overwritten by old input), and "Save copy" / ⌘S downloads the file again
- * with the text written into both the markup and the embedded deck JSON, so
- * the copy re-imports into the canvas with the fields filled in.
- */
 const PRESENTATION_CSS = `
     html, body { margin: 0; height: 100%; background: #0b1220; overflow: hidden; font-family: Inter, system-ui, sans-serif; }
     .deck { position: fixed; inset: 0; }
@@ -215,11 +211,12 @@ var slides=[].slice.call(document.querySelectorAll(".slide")),n=slides.length,i=
 var counter=document.querySelector(".counter"),progress=document.querySelector(".progress"),hint=document.querySelector(".hint");
 var fields=[].slice.call(document.querySelectorAll("textarea[data-field]")),deckEl=document.querySelector(".deck"),saveBtn=document.querySelector(".save");
 function isField(t){return !!(t&&t.closest&&t.closest("textarea,input,select,[contenteditable]"))}
-function fit(){var s=Math.min(innerWidth/${SLIDE_WIDTH},innerHeight/${SLIDE_HEIGHT});document.documentElement.style.setProperty("--s",s)}
+function fit(){var cur=slides[i];var sw=cur&&parseFloat(cur.style.width)||${SLIDE_WIDTH},sh=cur&&parseFloat(cur.style.height)||${SLIDE_HEIGHT};var s=Math.min(innerWidth/sw,innerHeight/sh);document.documentElement.style.setProperty("--s",s)}
 function steps(s){return [].slice.call(s.querySelectorAll("[data-step]"))}
 function pending(s){return steps(s).filter(function(e){return e.classList.contains("pending")})}
 function show(k,fromBack){i=Math.max(0,Math.min(n-1,k));slides.forEach(function(s,j){s.classList.toggle("active",j===i)});
  steps(slides[i]).forEach(function(e){e.classList.toggle("pending",!fromBack)});
+ fit();
  counter.textContent=(i+1)+" / "+n;progress.style.width=((i+1)/n*100)+"%";history.replaceState(null,"","#"+(i+1))}
 function next(){var p=pending(slides[i]);if(p.length){var m=Math.min.apply(null,p.map(function(e){return +e.dataset.step}));p.forEach(function(e){if(+e.dataset.step===m)e.classList.remove("pending")});return}if(i<n-1)show(i+1)}
 function prev(){var shown=steps(slides[i]).filter(function(e){return !e.classList.contains("pending")});if(shown.length){var m=Math.max.apply(null,shown.map(function(e){return +e.dataset.step}));shown.forEach(function(e){if(+e.dataset.step===m)e.classList.add("pending")});return}if(i>0)show(i-1,true)}
@@ -292,7 +289,7 @@ ${deck.fontCss ? `  <style>\n${deck.fontCss}\n  </style>\n` : ""}  <style>${PRES
 </head>
 <body>
   <main class="deck"${fillable ? ` data-stamp="${stampOf(payload)}"` : ""}>
-${deck.slides.map(renderSlide).join("\n")}
+${deck.slides.map((slide, index) => renderSlide(slide, index, deck)).join("\n")}
   </main>
   <div class="counter"></div>
   <div class="progress"></div>
@@ -320,19 +317,24 @@ function parseDeckJson(html: string): Deck | null {
   try {
     const parsed = JSON.parse(match[1]) as Deck;
     if (!parsed?.slides?.length) return null;
-    return { ...parsed, width: SLIDE_WIDTH, height: SLIDE_HEIGHT };
+    return {
+      ...parsed,
+      width: parsed.width && parsed.width > 0 ? parsed.width : SLIDE_WIDTH,
+      height: parsed.height && parsed.height > 0 ? parsed.height : SLIDE_HEIGHT,
+      mode: parsed.mode ?? "free",
+    };
   } catch {
     return null;
   }
 }
 
 function attr(tag: string, name: string): string {
-  const match = tag.match(new RegExp(`${name}="([^"]*)"`, "i"));
-  return match?.[1] ?? "";
+  const match = tag.match(new RegExp(`\\b${name}\\s*=\\s*"([^"]*)"|\\b${name}\\s*=\\s*'([^']*)'`, "i"));
+  return match?.[1] ?? match?.[2] ?? "";
 }
 
 function styleValue(style: string, name: string): string {
-  const match = style.match(new RegExp(`${name}\\s*:\\s*([^;]+)`, "i"));
+  const match = style.match(new RegExp(`(?:^|;)\\s*${name}\\s*:\\s*([^;]+)`, "i"));
   return match?.[1]?.trim() ?? "";
 }
 
@@ -354,34 +356,46 @@ function parseExportedDeck(html: string): Deck | null {
     const sectionTag = block[1] ?? "";
     const body = block[2] ?? "";
     const style = attr(sectionTag, "style");
+    const slideW = px(styleValue(style, "width"), SLIDE_WIDTH);
+    const slideH = px(styleValue(style, "height"), SLIDE_HEIGHT);
     const slide: Slide = {
       id: attr(sectionTag, "data-slide") || uid("slide"),
       name: attr(sectionTag, "data-name") || `Slide ${slides.length + 1}`,
       background: styleValue(style, "background") || "#ffffff",
+      width: slideW !== SLIDE_WIDTH ? slideW : undefined,
+      height: slideH !== SLIDE_HEIGHT ? slideH : undefined,
       components: [],
     };
     for (const match of body.matchAll(
-      /<div\b([^>]*data-component="([^"]+)"[^>]*)>([\s\S]*?)<\/div>/gi,
+      /<div\b([^>]*data-component="([^"]+)"[^>]*)>([\s\S]*?)<\/div>(?=\s*(?:<div\b[^>]*data-component=|$))/gi,
     )) {
       const tag = match[1] ?? "";
       const type = match[2] as SlideComponent["type"];
       const inner = match[3] ?? "";
-      const boxStyle = attr(tag, "style");
+      const boxStyle = unescapeHtml(attr(tag, "style"));
+      const borderStr = styleValue(boxStyle, "border") || undefined;
+      const parsedBorder = borderStr ? parseBorder(borderStr) : undefined;
       const component: SlideComponent = {
         id: attr(tag, "data-id") || uid(type),
         type,
-        name: attr(tag, "data-name") || type,
+        name: unescapeHtml(attr(tag, "data-name")) || type,
         x: px(styleValue(boxStyle, "left"), 0),
         y: px(styleValue(boxStyle, "top"), 0),
         width: px(styleValue(boxStyle, "width"), 200),
         height: px(styleValue(boxStyle, "height"), 80),
         opacity: Number(styleValue(boxStyle, "opacity") || 1),
         background: styleValue(boxStyle, "background") || undefined,
-        borderRadius: px(styleValue(boxStyle, "border-radius"), 0) || undefined,
-        border: styleValue(boxStyle, "border") || undefined,
+        borderRadius: styleValue(boxStyle, "border-radius") ? px(styleValue(boxStyle, "border-radius"), 0) : undefined,
+        border: borderStr,
+        borderWidth: parsedBorder && parsedBorder.width > 0 ? parsedBorder.width : undefined,
+        borderStyle: parsedBorder && parsedBorder.width > 0 ? parsedBorder.style : undefined,
+        borderColor: parsedBorder && parsedBorder.width > 0 ? parsedBorder.color : undefined,
+        padding: styleValue(boxStyle, "padding") ? px(styleValue(boxStyle, "padding"), 0) : undefined,
+        margin: styleValue(boxStyle, "margin") ? px(styleValue(boxStyle, "margin"), 0) : undefined,
+        boxShadow: styleValue(boxStyle, "box-shadow") || undefined,
       };
       if (type === "text") {
-        const textStyle = inner.match(/style="([^"]*)"/)?.[1] ?? "";
+        const textStyle = unescapeHtml(inner.match(/style="([^"]*)"/)?.[1] ?? "");
         component.text = inner
           .replace(/<[^>]+>/g, "")
           .replaceAll("&amp;", "&")
@@ -391,8 +405,20 @@ function parseExportedDeck(html: string): Deck | null {
         component.fontSize = px(styleValue(textStyle, "font-size"), 32);
         component.fontWeight = Number(styleValue(textStyle, "font-weight") || 500);
         component.fontFamily = styleValue(textStyle, "font-family") || undefined;
+        const fontStyle = styleValue(textStyle, "font-style");
+        if (fontStyle === "italic" || fontStyle === "normal") component.fontStyle = fontStyle;
+        const textDeco = styleValue(textStyle, "text-decoration");
+        if (textDeco) {
+          component.textDecoration = textDeco;
+        }
         component.color = styleValue(textStyle, "color") || "#111827";
         component.textAlign = (styleValue(textStyle, "text-align") as TextAlign) || "left";
+        if (styleValue(textStyle, "line-height")) {
+          component.lineHeight = Number(styleValue(textStyle, "line-height")) || 1.25;
+        }
+        if (styleValue(textStyle, "letter-spacing")) {
+          component.letterSpacing = px(styleValue(textStyle, "letter-spacing"), 0);
+        }
       }
       if (type === "input") {
         const fieldTag = inner.match(/<textarea\b([^>]*)>/i)?.[1] ?? "";
@@ -402,10 +428,18 @@ function parseExportedDeck(html: string): Deck | null {
         component.fontSize = px(styleValue(fieldStyle, "font-size"), 32);
         component.fontWeight = Number(styleValue(fieldStyle, "font-weight") || 500);
         component.fontFamily = styleValue(fieldStyle, "font-family") || undefined;
+        const fontStyle = styleValue(fieldStyle, "font-style");
+        if (fontStyle === "italic" || fontStyle === "normal") component.fontStyle = fontStyle;
+        const textDeco = styleValue(fieldStyle, "text-decoration");
+        if (textDeco) {
+          component.textDecoration = textDeco;
+        }
         component.color = styleValue(fieldStyle, "color") || "#111827";
         component.textAlign = (styleValue(fieldStyle, "text-align") as TextAlign) || "left";
         component.lineHeight = Number(styleValue(fieldStyle, "line-height")) || undefined;
-        component.padding = px(styleValue(boxStyle, "padding"), 0) || undefined;
+        if (styleValue(fieldStyle, "letter-spacing")) {
+          component.letterSpacing = px(styleValue(fieldStyle, "letter-spacing"), 0);
+        }
       }
       if (type === "image") {
         component.src = inner.match(/src="([^"]*)"/)?.[1] ?? "";
@@ -419,88 +453,193 @@ function parseExportedDeck(html: string): Deck | null {
   }
   if (!slides.some((slide) => slide.components.length)) return null;
   const title = html.match(/<title>([^<]+)<\/title>/i)?.[1] ?? "Imported deck";
+  const firstSlide = slides[0];
   return {
     title,
-    width: SLIDE_WIDTH,
-    height: SLIDE_HEIGHT,
+    width: firstSlide?.width ?? SLIDE_WIDTH,
+    height: firstSlide?.height ?? SLIDE_HEIGHT,
+    mode: "free",
     slides,
     source: "user",
     updatedAt: new Date().toISOString(),
   };
 }
 
+export function isSlideDeckMarkup(html: string): boolean {
+  if (/\bdata-slide\b/i.test(html)) return true;
+  if (/class\s*=\s*["'][^"']*\bslide\b[^"']*["']/i.test(html)) return true;
+  const sections = [...html.matchAll(/<section\b[^>]*>[\s\S]*?<\/section>/gi)];
+  return sections.length > 1 && !/<(main|article|nav|footer)\b/i.test(html);
+}
+
 function splitSlideMarkup(html: string): string[] {
-  const slides = [
+  const slideDivs = [
     ...html.matchAll(/<div\b[^>]*class="[^"]*\bslide\b[^"]*"[^>]*>[\s\S]*?<\/div>/gi),
-    ...html.matchAll(/<section\b[^>]*>[\s\S]*?<\/section>/gi),
+    ...html.matchAll(/<section\b[^>]*class="[^"]*\bslide\b[^"]*"[^>]*>[\s\S]*?<\/section>/gi),
+    ...html.matchAll(/<section\b[^>]*data-slide[^>]*>[\s\S]*?<\/section>/gi),
   ].map((match) => match[0]);
-  return slides.length ? slides : [html];
+  if (slideDivs.length) return slideDivs;
+
+  // Only treat plain <section> tags as separate slides when the document is a multi-section slide deck,
+  // not a single-section or general webpage with <main>/<article>/<nav>/<footer>.
+  const sections = [...html.matchAll(/<section\b[^>]*>[\s\S]*?<\/section>/gi)].map((m) => m[0]);
+  if (sections.length >= 1 && !/<(main|article|nav|footer|table|form)\b/i.test(html)) {
+    return sections;
+  }
+  return [html];
 }
 
 function stripTags(value: string): string {
   return value
+    .replace(/<br\s*\/?>/gi, "\n")
     .replace(/<[^>]+>/g, " ")
     .replace(/&nbsp;/g, " ")
     .replaceAll("&amp;", "&")
     .replaceAll("&lt;", "<")
     .replaceAll("&gt;", ">")
-    .replace(/\s+/g, " ")
+    .replace(/[ \t]+/g, " ")
+    .replace(/\n\s+/g, "\n")
     .trim();
 }
 
 function extractApproxSlide(markup: string, index: number): Slide {
   const slide = emptySlide(`Slide ${index + 1}`);
-  const open = markup.match(/^<[^>]+>/)?.[0] ?? "";
-  const bg = styleValue(attr(open, "style"), "background") ||
-    styleValue(attr(open, "style"), "background-color");
+  const bodyTag = markup.match(/<body\b[^>]*>/i)?.[0] ?? "";
+  const open = markup.match(/^\s*<(?:section|div|main|article)\b[^>]*>/i)?.[0] ?? "";
+  const rootStyle = [attr(bodyTag, "style"), attr(open, "style")].filter(Boolean).join(";");
+  const bg =
+    styleValue(rootStyle, "background") ||
+    styleValue(rootStyle, "background-color");
   if (bg) slide.background = bg;
+  const rootW = px(styleValue(rootStyle, "width"), 0);
+  const rootH = px(styleValue(rootStyle, "height") || styleValue(rootStyle, "min-height"), 0);
+  if (rootW >= 120) slide.width = rootW;
+  if (rootH >= 80) slide.height = rootH;
 
+  const cleaned = markup
+    .replace(/<script\b[\s\S]*?<\/script>/gi, "")
+    .replace(/<style\b[\s\S]*?<\/style>/gi, "")
+    .replace(/<head\b[\s\S]*?<\/head>/gi, "");
+
+  // Extract styled container cards/boxes if they have explicit backgrounds or borders
   let y = 80;
+  for (const boxMatch of cleaned.matchAll(/<(div|article|aside|header|footer|button|a)\b([^>]*)>([\s\S]*?)<\/\1>/gi)) {
+    const attrs = boxMatch[2] ?? "";
+    const inline = attr(attrs, "style");
+    if (!inline) continue;
+    const boxBg = styleValue(inline, "background") || styleValue(inline, "background-color");
+    const boxBorder = styleValue(inline, "border");
+    if (!boxBg && !boxBorder) continue;
+    const w = px(styleValue(inline, "width"), 480);
+    const h = px(styleValue(inline, "height"), 160);
+    const x = px(styleValue(inline, "left"), 80);
+    const top = styleValue(inline, "top") ? px(styleValue(inline, "top"), y) : y;
+    const radius = styleValue(inline, "border-radius") ? px(styleValue(inline, "border-radius"), 0) : undefined;
+    const pad = styleValue(inline, "padding") ? px(styleValue(inline, "padding"), 0) : undefined;
+    slide.components.push({
+      id: uid("container"),
+      type: "container",
+      name: attr(attrs, "data-name") || attr(attrs, "class").split(/\s+/)[0] || "Container",
+      x,
+      y: top,
+      width: w,
+      height: h,
+      opacity: Number(styleValue(inline, "opacity") || 1),
+      background: boxBg || undefined,
+      border: boxBorder || undefined,
+      borderRadius: radius,
+      padding: pad,
+    });
+  }
+
   const texts = [
-    ...markup.matchAll(
-      /<(h[1-3]|p)([^>]*)>([\s\S]*?)<\/\1>/gi,
+    ...cleaned.matchAll(
+      /<(h[1-6]|p|li|blockquote|button|label|span)([^>]*)>([\s\S]*?)<\/\1>/gi,
     ),
   ];
   for (const match of texts) {
-    const text = stripTags(match[3] ?? "");
-    if (text.length < 2) continue;
+    const inner = match[3] ?? "";
+    // Skip wrapper spans that contain block tags
+    if (/<(div|p|h[1-6]|ul|ol|table)\b/i.test(inner)) continue;
+    const text = stripTags(inner);
+    if (text.length < 1) continue;
     const tag = (match[1] ?? "p").toLowerCase();
-    const slot = attr(match[2] ?? "", "data-slot");
-    const fontSize = tag === "h1" ? 56 : tag === "h2" ? 40 : tag === "h3" ? 28 : 24;
-    const height = Math.max(48, Math.ceil(text.length / 48) * (fontSize + 10));
+    const attrs = match[2] ?? "";
+    const inline = attr(attrs, "style");
+    const slot = attr(attrs, "data-slot") || attr(attrs, "data-name");
+    const defaultSize =
+      tag === "h1" ? 56 : tag === "h2" ? 40 : tag === "h3" ? 28 : tag === "h4" ? 24 : 22;
+    const fontSize = px(styleValue(inline, "font-size"), defaultSize);
+    const fontWeight = Number(styleValue(inline, "font-weight")) || (tag.startsWith("h") ? 600 : 400);
+    const color = styleValue(inline, "color") || "#111827";
+    const textAlign = (styleValue(inline, "text-align") as TextAlign) || "left";
+    const fontStyle = styleValue(inline, "font-style") === "italic" ? "italic" : undefined;
+    const textDecoration =
+      styleValue(inline, "text-decoration").includes("underline")
+        ? "underline"
+        : styleValue(inline, "text-decoration").includes("line-through")
+          ? "line-through"
+          : undefined;
+    const bg = styleValue(inline, "background") || styleValue(inline, "background-color") || undefined;
+    const border = styleValue(inline, "border") || undefined;
+    const borderRadius = styleValue(inline, "border-radius") ? px(styleValue(inline, "border-radius"), 0) : undefined;
+    const padding = styleValue(inline, "padding") ? px(styleValue(inline, "padding"), 0) : undefined;
+    const width = px(styleValue(inline, "width"), Math.max(320, (slide.width ?? SLIDE_WIDTH) - 160));
+    const height = px(
+      styleValue(inline, "height"),
+      Math.max(48, Math.ceil(text.length / 48) * (fontSize + 12) + (padding ? padding * 2 : 0)),
+    );
+    const x = px(styleValue(inline, "left"), 80);
+    const top = styleValue(inline, "top") ? px(styleValue(inline, "top"), y) : y;
+
     slide.components.push({
       id: uid("text"),
       type: "text",
       name: slot || tag,
-      x: 80,
-      y,
-      width: 1760,
+      x,
+      y: top,
+      width,
       height,
-      opacity: 1,
+      opacity: Number(styleValue(inline, "opacity") || 1),
       text,
       fontSize,
-      fontWeight: tag.startsWith("h") ? 600 : 400,
-      fontFamily: "Inter, system-ui, sans-serif",
-      color: "#111827",
-      textAlign: "left",
-      lineHeight: 1.25,
+      fontWeight,
+      fontFamily: styleValue(inline, "font-family") || "Inter, system-ui, sans-serif",
+      fontStyle,
+      textDecoration,
+      color,
+      textAlign,
+      lineHeight: Number(styleValue(inline, "line-height")) || 1.25,
+      background: bg,
+      border,
+      borderRadius,
+      padding,
     });
-    y += height + 24;
+    if (!styleValue(inline, "top")) {
+      y = top + height + 24;
+    } else {
+      y = Math.max(y, top + height + 24);
+    }
   }
 
-  for (const match of markup.matchAll(/<img\b[^>]*src="([^"]+)"[^>]*>/gi)) {
+  for (const match of cleaned.matchAll(/<img\b([^>]*\bsrc="([^"]+)"[^>]*)>/gi)) {
+    const attrs = match[1] ?? "";
+    const inline = attr(attrs, "style");
+    const w = px(styleValue(inline, "width") || attr(attrs, "width"), 640);
+    const h = px(styleValue(inline, "height") || attr(attrs, "height"), 360);
     slide.components.push({
       id: uid("image"),
       type: "image",
-      name: "Image",
-      x: 120,
-      y: Math.min(y, 720),
-      width: 640,
-      height: 360,
+      name: attr(attrs, "alt") || "Image",
+      x: px(styleValue(inline, "left"), 120),
+      y: styleValue(inline, "top") ? px(styleValue(inline, "top"), y) : y,
+      width: w,
+      height: h,
       opacity: 1,
-      src: match[1],
+      src: match[2],
       objectFit: "cover",
     });
+    y += h + 24;
   }
 
   if (!slide.components.length) {
@@ -510,11 +649,14 @@ function extractApproxSlide(markup: string, index: number): Slide {
       name: "Imported HTML",
       x: 0,
       y: 0,
-      width: SLIDE_WIDTH,
-      height: SLIDE_HEIGHT,
+      width: slide.width ?? SLIDE_WIDTH,
+      height: slide.height ?? SLIDE_HEIGHT,
       opacity: 1,
       html: markup.trim(),
     });
+  } else if (!slide.height && y + 80 > SLIDE_HEIGHT) {
+    // Allow tall HTML documents to grow naturally instead of boxing at 1080px
+    slide.height = y + 80;
   }
   return slide;
 }
@@ -532,9 +674,13 @@ export function htmlToDeck(html: string): Deck {
   const title = html.match(/<title>([^<]+)<\/title>/i)?.[1] ?? "Imported deck";
   const deck = emptyDeck(title);
   deck.rawHtml = trimmed;
+  deck.mode = isSlideDeckMarkup(trimmed) ? "slide" : "free";
   deck.slides = splitSlideMarkup(trimmed).map((block, index) =>
     extractApproxSlide(block, index),
   );
+  const first = deck.slides[0];
+  if (first?.width) deck.width = first.width;
+  if (first?.height) deck.height = first.height;
   return deck;
 }
 

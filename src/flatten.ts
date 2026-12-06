@@ -1,5 +1,5 @@
-import { colorAlpha, cssColorValue, isTransparent } from "./color.ts";
-import type { AnimationEffect, Deck, LayerAnimation, Slide, SlideComponent } from "./types.ts";
+import { colorAlpha, cssColorValue, isTransparent, parseBorder } from "./color.ts";
+import type { AnimationEffect, BorderStyle, Deck, LayerAnimation, Slide, SlideComponent } from "./types.ts";
 import {
   SLIDE_HEIGHT,
   SLIDE_WIDTH,
@@ -185,9 +185,9 @@ function svgToDataUri(el: SVGSVGElement, style: CSSStyleDeclaration, rect: DOMRe
 function mapRect(
   rect: DOMRect,
   root: DOMRect,
+  scaleX: number,
+  scaleY: number,
 ): { x: number; y: number; width: number; height: number } {
-  const scaleX = SLIDE_WIDTH / Math.max(root.width, 1);
-  const scaleY = SLIDE_HEIGHT / Math.max(root.height, 1);
   return {
     x: (rect.left - root.left) * scaleX,
     y: (rect.top - root.top) * scaleY,
@@ -196,13 +196,40 @@ function mapRect(
   };
 }
 
-function flattenSlideEl(root: Element, index: number): Slide {
+function measureNaturalBounds(root: Element, rootRect: DOMRect): { width: number; height: number } {
+  const htmlEl = root as HTMLElement;
+  let maxRight = Math.max(rootRect.width, htmlEl.scrollWidth || 0);
+  let maxBottom = Math.max(rootRect.height, htmlEl.scrollHeight || 0);
+  root.querySelectorAll("*").forEach((el) => {
+    const style = getComputedStyle(el);
+    if (style.display === "none" || style.visibility === "hidden") return;
+    const r = el.getBoundingClientRect();
+    if (r.width > 0.5 && r.height > 0.5) {
+      maxRight = Math.max(maxRight, r.right - rootRect.left);
+      maxBottom = Math.max(maxBottom, r.bottom - rootRect.top);
+    }
+  });
+  return {
+    width: Math.max(320, Math.round(maxRight || SLIDE_WIDTH)),
+    height: Math.max(200, Math.round(maxBottom || SLIDE_HEIGHT)),
+  };
+}
+
+function flattenSlideEl(root: Element, index: number, isSlideDeck = true): Slide {
   const slide = emptySlide(`Slide ${index + 1}`);
   revealBuildSteps(root);
   const rootRect = root.getBoundingClientRect();
-  // Geometry is mapped onto 1920×1080; type and radii must scale with it or a
-  // slide rendered at 1680px (rail beside it) gets boxes that outgrow their text.
-  const scale = SLIDE_WIDTH / Math.max(rootRect.width, 1);
+  const natural = measureNaturalBounds(root, rootRect);
+  const scaleX = isSlideDeck ? SLIDE_WIDTH / Math.max(rootRect.width, 1) : 1;
+  const scaleY = isSlideDeck ? SLIDE_HEIGHT / Math.max(rootRect.height, 1) : 1;
+  const scale = scaleX;
+  if (!isSlideDeck) {
+    slide.width = natural.width;
+    slide.height = natural.height;
+  } else if (natural.height > rootRect.height * 1.15 && rootRect.height > 0) {
+    slide.width = SLIDE_WIDTH;
+    slide.height = Math.round(natural.height * scaleX);
+  }
   const rootStyle = getComputedStyle(root);
   const rootBackground = paintedBackground(rootStyle);
   if (rootBackground) slide.background = rootBackground;
@@ -230,7 +257,7 @@ function flattenSlideEl(root: Element, index: number): Slide {
     }
     const rect = el.getBoundingClientRect();
     if (rect.width < 4 || rect.height < 2) return;
-    const box = mapRect(rect, rootRect);
+    const box = mapRect(rect, rootRect, scaleX, scaleY);
     const round = (value: number) => Math.round(value * 100) / 100;
     animation = detectAnimation(el, root, steps);
 
@@ -276,19 +303,33 @@ function flattenSlideEl(root: Element, index: number): Slide {
         src: bgImage,
         objectFit: style.backgroundSize === "contain" ? "contain" : "cover",
       });
-    } else if (background && el !== root && background !== slide.background) {
+    } else if (
+      el !== root &&
+      ((background && background !== slide.background) ||
+        (style.borderStyle && style.borderStyle !== "none" && Number.parseFloat(style.borderWidth) > 0 && !isTransparent(style.borderColor)) ||
+        (style.boxShadow && style.boxShadow !== "none"))
+    ) {
+      const hasBorder =
+        Boolean(style.borderStyle && style.borderStyle !== "none") &&
+        Number.parseFloat(style.borderWidth) > 0 &&
+        !isTransparent(style.borderColor);
+      const bWidth = hasBorder ? round((Number.parseFloat(style.borderWidth) || 0) * scale) : undefined;
+      const bStyle = hasBorder ? ((style.borderStyle as BorderStyle) || "solid") : undefined;
+      const bColor = hasBorder ? cssColorValue(style.borderColor) : undefined;
+      const borderStr = hasBorder ? `${bWidth}px ${bStyle} ${bColor}` : undefined;
       add({
         id: uid("container"),
         type: "container",
-        name: (typeof el.className === "string" && el.className.split(/\s+/)[0]) || "Frame",
+        name: el.getAttribute("data-slot") || (typeof el.className === "string" && el.className.split(/\s+/)[0]) || el.tagName.toLowerCase() || "Frame",
         ...box,
         opacity: round(opacity),
-        background,
-        borderRadius: (Number.parseFloat(style.borderRadius) || 0) * scale,
-        border:
-          style.borderWidth !== "0px" && style.borderStyle !== "none"
-            ? `${style.borderWidth} ${style.borderStyle} ${style.borderColor}`
-            : undefined,
+        background: background || "transparent",
+        borderRadius: round((Number.parseFloat(style.borderRadius) || 0) * scale),
+        border: borderStr,
+        borderWidth: bWidth,
+        borderStyle: bStyle,
+        borderColor: bColor,
+        boxShadow: style.boxShadow && style.boxShadow !== "none" ? style.boxShadow : undefined,
       });
     }
 
@@ -320,7 +361,7 @@ function flattenSlideEl(root: Element, index: number): Slide {
       const textRect = ownTextRect(el, children.length > 0);
       const textBox = { ...box };
       if (textRect && children.length > 0) {
-        const lines = mapRect(textRect, rootRect);
+        const lines = mapRect(textRect, rootRect, scaleX, scaleY);
         // The layer's padding is applied on render too; keep the text where it was.
         textBox.y = lines.y - padding * scale;
         textBox.height = lines.height + 2 * padding * scale;
@@ -340,6 +381,12 @@ function flattenSlideEl(root: Element, index: number): Slide {
         fontSize,
         fontWeight: Number.parseInt(style.fontWeight, 10) || 400,
         fontFamily: style.fontFamily,
+        fontStyle: style.fontStyle === "italic" || style.fontStyle === "oblique" ? "italic" : undefined,
+        textDecoration: (style.textDecorationLine || style.textDecoration || "").includes("underline")
+          ? "underline"
+          : (style.textDecorationLine || style.textDecoration || "").includes("line-through")
+            ? "line-through"
+            : undefined,
         color: cssColorValue(style.color),
         textAlign: (style.textAlign as SlideComponent["textAlign"]) || "left",
         lineHeight: Number.parseFloat(style.lineHeight) / Math.max(Number.parseFloat(style.fontSize) || 24, 1) || 1.2,
@@ -354,7 +401,7 @@ function flattenSlideEl(root: Element, index: number): Slide {
         // words never wrap again.
         for (const line of lines) {
           const lineText = withCase(line.text);
-          const lineBox = mapRect(line.rect, rootRect);
+          const lineBox = mapRect(line.rect, rootRect, scaleX, scaleY);
           add({
             ...layer,
             id: uid("text"),
@@ -548,6 +595,21 @@ function isWidescreen(el: Element): boolean {
   const rect = el.getBoundingClientRect();
   const aspect = rect.width / Math.max(rect.height, 1);
   return aspect > 1.5 && aspect < 2.1;
+}
+
+function hasExplicitSlides(scope: ParentNode & { children: HTMLCollection }): boolean {
+  const matches = [...scope.querySelectorAll(SLIDE_SELECTOR)].filter(
+    (el) => !el.matches(CHROME_SELECTOR) && !el.closest(CHROME_SELECTOR) && !el.closest(THUMB_ANCESTOR),
+  );
+  if (matches.length > 0) return true;
+  const children = [...scope.children].filter(
+    (el) =>
+      !["SCRIPT", "STYLE", "LINK", "TEMPLATE"].includes(el.tagName) &&
+      !el.matches(CHROME_SELECTOR) &&
+      !el.matches(THUMB_ANCESTOR),
+  );
+  const widescreen = children.filter((el) => isSlideSized(el) && isWidescreen(el));
+  return widescreen.length >= 2;
 }
 
 function collectSlideRoots(scope: ParentNode & { children: HTMLCollection }): Element[] {
@@ -861,10 +923,17 @@ async function flattenViaIframe(html: string): Promise<Deck | null> {
     imported.head.append(freeze);
     imported.body.classList.add(...PAGE_STATE_CLASSES);
     await waitForAssets(imported, imported);
+    const explicitSlides = hasExplicitSlides(imported.body);
+    const roots = explicitSlides ? collectSlideRoots(imported.body) : [imported.body];
     const deck = emptyDeck(imported.title || "Imported deck");
     deck.source = "user";
+    deck.mode = explicitSlides ? "slide" : "free";
     deck.fontCss = collectFontCss(imported) || undefined;
-    deck.slides = collectSlideRoots(imported.body).map((root, index) => flattenSlideEl(root, index));
+    deck.slides = roots.map((root, index) => flattenSlideEl(root, index, explicitSlides));
+    if (!explicitSlides && deck.slides[0]) {
+      deck.width = deck.slides[0].width || SLIDE_WIDTH;
+      deck.height = deck.slides[0].height || SLIDE_HEIGHT;
+    }
     return deck;
   } finally {
     iframe.remove();
@@ -972,10 +1041,17 @@ async function flattenViaShadow(html: string): Promise<Deck> {
     wrapper.classList.add(...PAGE_STATE_CLASSES);
 
     await waitForAssets(shadow, document);
+    const explicitSlides = hasExplicitSlides(wrapper);
+    const roots = explicitSlides ? collectSlideRoots(wrapper) : [wrapper];
     const deck = emptyDeck(parsed.title || "Imported deck");
     deck.source = "user";
+    deck.mode = explicitSlides ? "slide" : "free";
     deck.fontCss = fontCss || undefined;
-    deck.slides = collectSlideRoots(wrapper).map((root, index) => flattenSlideEl(root, index));
+    deck.slides = roots.map((root, index) => flattenSlideEl(root, index, explicitSlides));
+    if (!explicitSlides && deck.slides[0]) {
+      deck.width = deck.slides[0].width || SLIDE_WIDTH;
+      deck.height = deck.slides[0].height || SLIDE_HEIGHT;
+    }
     return deck;
   } finally {
     host.remove();

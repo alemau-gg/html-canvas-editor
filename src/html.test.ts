@@ -60,3 +60,136 @@ test("leaves decks without input fields free of the save chrome", () => {
   assert.ok(!html.includes("data-stamp="));
   assert.ok(!html.includes("<textarea"));
 });
+
+import {
+  collectDeckColors,
+  cssColorToHex,
+  formatBorder,
+  isTransparent,
+  parseBorder,
+  resolveComponentBorder,
+} from "./color.ts";
+import { clampComponent, contentBounds, slideSize } from "./types.ts";
+
+test("clampComponent is unboxed by default and only boxes in slide mode", () => {
+  const original = {
+    ...defaultComponent("container", -120, 1400),
+    width: 2400,
+    height: 1600,
+  };
+  const unboxed = clampComponent(original);
+  assert.equal(unboxed.x, -120);
+  assert.equal(unboxed.y, 1400);
+  assert.equal(unboxed.width, 2400);
+  assert.equal(unboxed.height, 1600);
+
+  const boxed = clampComponent(original, { boxed: true, maxWidth: 1920, maxHeight: 1080 });
+  assert.equal(boxed.x, 0);
+  assert.equal(boxed.y, 0);
+  assert.equal(boxed.width, 1920);
+  assert.equal(boxed.height, 1080);
+});
+
+test("arbitrary HTML documents import in unboxed free mode and preserve cards and styles", () => {
+  const doc = htmlToDeck(`
+    <!DOCTYPE html>
+    <html>
+      <head><title>Product Landing Page</title></head>
+      <body style="background:#f8fafc;width:1280px;min-height:1800px">
+        <main>
+          <div class="hero-card" style="background:#ffffff;border:2px dashed #4469fc;border-radius:16px;padding:24px;width:960px;height:240px">
+            <h1 style="color:#0f172a;font-size:48px;font-style:italic;text-decoration:underline">Unboxed HTML Canvas</h1>
+            <p style="color:#475569;font-size:20px">Works with any HTML document, not just slides.</p>
+          </div>
+        </main>
+      </body>
+    </html>
+  `);
+  assert.equal(doc.mode, "free");
+  assert.equal(doc.slides.length, 1);
+  const size = slideSize(doc, doc.slides[0]);
+  assert.equal(size.width, 1280);
+  assert.equal(size.height, 1800);
+  const card = doc.slides[0]!.components.find((c) => c.type === "container");
+  assert.ok(card);
+  assert.equal(card.background, "#ffffff");
+  assert.equal(card.borderRadius, 16);
+  const heading = doc.slides[0]!.components.find((c) => c.type === "text" && c.text?.includes("Unboxed HTML Canvas"));
+  assert.ok(heading);
+  assert.equal(heading.fontStyle, "italic");
+  assert.equal(heading.textDecoration, "underline");
+});
+
+test("round-trips rich typography, outline, shadow, spacing, and custom page dimensions", () => {
+  const deck = emptyDeck("Rich Styling");
+  deck.mode = "free";
+  deck.width = 1440;
+  deck.height = 1080;
+  deck.slides[0]!.width = 1440;
+  deck.slides[0]!.height = 1080;
+
+  const text = {
+    ...defaultComponent("text", 100, 120),
+    text: "Styled Headline",
+    fontStyle: "italic" as const,
+    textDecoration: "underline line-through",
+    textAlign: "justify" as const,
+    color: "#2563eb",
+    background: "#eff6ff",
+    borderWidth: 4,
+    borderStyle: "dashed" as const,
+    borderColor: "#1d4ed8",
+    borderRadius: 20,
+    padding: 24,
+    margin: 16,
+    boxShadow: "0 12px 28px rgba(15, 23, 42, 0.16)",
+  };
+  deck.slides[0]!.components.push(text);
+
+  const html = deckToHtml(deck);
+  const bare = html.replace(/<script type="application\/json" id="deck-data">[\s\S]*?<\/script>/, "");
+  const restored = htmlToDeck(bare);
+  assert.equal(restored.width, 1440);
+  assert.equal(restored.height, 1080);
+  const restoredText = restored.slides[0]!.components.find((c) => c.id === text.id);
+  assert.ok(restoredText);
+  assert.equal(restoredText.fontStyle, "italic");
+  assert.equal(restoredText.textDecoration, "underline line-through");
+  assert.equal(restoredText.textAlign, "justify");
+  assert.equal(restoredText.color, "#2563eb");
+  assert.equal(restoredText.background, "#eff6ff");
+  assert.equal(restoredText.borderWidth, 4);
+  assert.equal(restoredText.borderStyle, "dashed");
+  assert.equal(restoredText.borderColor, "#1d4ed8");
+  assert.equal(restoredText.borderRadius, 20);
+  assert.equal(restoredText.padding, 24);
+  assert.equal(restoredText.margin, 16);
+  assert.equal(restoredText.boxShadow, "0 12px 28px rgba(15, 23, 42, 0.16)");
+
+  const bounds = contentBounds(restored.slides[0]!, 1440, 1080);
+  assert.equal(bounds.width >= 1440, true);
+});
+
+test("color and border helpers parse, format, and collect deck swatches", () => {
+  assert.equal(cssColorToHex("rgb(37, 99, 235)"), "#2563eb");
+  assert.equal(cssColorToHex("navy"), "#1e3a8a");
+  assert.equal(isTransparent("rgba(0, 0, 0, 0)"), true);
+  assert.equal(isTransparent("#2563eb"), false);
+
+  const parsed = parseBorder("4px dotted rgb(239, 68, 68)");
+  assert.deepEqual(parsed, { width: 4, style: "dotted", color: "#ef4444" });
+  assert.equal(formatBorder(2, "solid", "#10b981"), "2px solid #10b981");
+  assert.equal(formatBorder(0, "none", "#10b981"), undefined);
+
+  const comp = {
+    ...defaultComponent("container", 0, 0),
+    borderWidth: 4,
+    borderStyle: "dashed" as const,
+    borderColor: "#8b5cf6",
+  };
+  assert.equal(resolveComponentBorder(comp), "4px dashed #8b5cf6");
+
+  const deck = sampleDeck();
+  const colors = collectDeckColors(deck);
+  assert.equal(colors.length > 4, true);
+});

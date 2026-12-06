@@ -1,3 +1,4 @@
+import { resolveComponentBorder } from "./color.ts";
 import { ANIMATION_KEYFRAMES } from "./html.ts";
 import type { SlideComponent } from "./types.ts";
 
@@ -21,8 +22,10 @@ export function componentNode(component: SlideComponent, fillable = false): HTML
   el.style.opacity = String(component.opacity);
   el.style.borderRadius = component.borderRadius != null ? `${component.borderRadius}px` : "";
   el.style.background = component.background ?? "";
-  el.style.border = component.border ?? "";
+  el.style.border = resolveComponentBorder(component);
   el.style.padding = component.padding != null ? `${component.padding}px` : "";
+  el.style.margin = component.margin != null ? `${component.margin}px` : "";
+  el.style.boxShadow = component.boxShadow ?? "";
 
   if (component.type === "text" || component.type === "input") {
     const isInput = component.type === "input";
@@ -40,6 +43,8 @@ export function componentNode(component: SlideComponent, fillable = false): HTML
     text.style.fontSize = `${component.fontSize ?? 32}px`;
     text.style.fontWeight = String(component.fontWeight ?? 500);
     text.style.fontFamily = component.fontFamily ?? "Inter, system-ui, sans-serif";
+    text.style.fontStyle = component.fontStyle ?? "normal";
+    text.style.textDecoration = component.textDecoration ?? "none";
     text.style.color = component.color ?? "#111827";
     text.style.textAlign = component.textAlign ?? "left";
     text.style.lineHeight = String(component.lineHeight ?? 1.25);

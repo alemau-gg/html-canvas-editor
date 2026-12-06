@@ -5,7 +5,7 @@ import { htmlToDeck } from "./html.ts";
 import { pptxToDeck } from "./pptx-import.ts";
 import { sampleDeck } from "./sample.ts";
 import type { Deck, DeckSource } from "./types.ts";
-import { emptyDeck, emptySlide } from "./types.ts";
+import { SLIDE_HEIGHT, SLIDE_WIDTH, emptyDeck, emptySlide } from "./types.ts";
 
 /**
  * Deck storage keyed by deck id.
@@ -93,8 +93,9 @@ function normalize(deck: Deck, id: string, source: DeckSource): Deck {
   return {
     ...deck,
     id,
-    width: 1920,
-    height: 1080,
+    width: deck.width && deck.width > 0 ? deck.width : SLIDE_WIDTH,
+    height: deck.height && deck.height > 0 ? deck.height : SLIDE_HEIGHT,
+    mode: deck.mode ?? "free",
     source,
     updatedAt: new Date().toISOString(),
     slides: deck.slides.map((slide, index) => ({

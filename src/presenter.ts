@@ -1,7 +1,7 @@
 import { animationValue } from "./html.ts";
 import { componentNode, ensureAnimationKeyframes } from "./render.ts";
 import type { Deck, Slide, SlideComponent } from "./types.ts";
-import { SLIDE_HEIGHT, SLIDE_WIDTH } from "./types.ts";
+import { SLIDE_HEIGHT, SLIDE_WIDTH, slideSize } from "./types.ts";
 import "./presenter.css";
 
 export type PresenterOptions = {
@@ -152,7 +152,11 @@ export class Presenter {
   }
 
   private fit() {
-    const scale = Math.min(this.root.clientWidth / SLIDE_WIDTH, this.root.clientHeight / SLIDE_HEIGHT);
+    const size = slideSize(this.deck, this.slide());
+    this.slideEl.style.width = `${size.width}px`;
+    this.slideEl.style.height = `${size.height}px`;
+    this.slideEl.style.overflow = this.deck.mode === "slide" ? "hidden" : "visible";
+    const scale = Math.min(this.root.clientWidth / Math.max(size.width, 1), this.root.clientHeight / Math.max(size.height, 1));
     if (scale > 0) this.slideEl.style.transform = `translate(-50%, -50%) scale(${scale})`;
   }
 
@@ -169,6 +173,7 @@ export class Presenter {
     const slide = this.slide();
     this.revealed = fromBack ? this.steps(slide).length : 0;
     this.slideEl.style.background = slide.background;
+    this.fit();
     this.slideEl.replaceChildren(
       ...slide.components.map((component) => {
         const node = componentNode(component, true);

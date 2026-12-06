@@ -470,7 +470,7 @@ app.onhostcontextchanged = (context) => {
 app.ontoolresult = (result) => {
   const deck = deckFromToolResult(result);
   if (deck) {
-    editor.setDeck(deck, "Loaded from MCP tool");
+    editor.setDeck(deck, "Ready");
   }
 };
 
