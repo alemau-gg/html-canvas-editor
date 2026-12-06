@@ -1,7 +1,6 @@
 import { App } from "@modelcontextprotocol/ext-apps";
 import { SlideEditor } from "./editor.ts";
-import { fileSlug } from "./html.ts";
-import { deckSummary } from "./html.ts";
+import { deckSummary, fileSlug } from "./html.ts";
 import { sampleDeck } from "./sample.ts";
 import type { Deck } from "./types.ts";
 import { emptyDeck, emptySlide } from "./types.ts";
@@ -20,7 +19,7 @@ const standalone = window.self === window.top || location.search.includes("stand
 const serverBase = (window.__CANVAS_BASE__ || (standalone ? location.origin : "")).replace(/\/$/, "");
 // autoResize measures the document at max-content, which for a 100%-height
 // grid is meaningless; the app reports its own size per display mode below.
-const app = new App({ name: "HTML slide canvas", version: "0.1.0" }, {}, { autoResize: false });
+const app = new App({ name: "HTML slide canvas", version: "0.3.0" }, {}, { autoResize: false });
 const appRoot = document.getElementById("app")!;
 const editor = new SlideEditor(appRoot, sampleDeck());
 
@@ -35,6 +34,7 @@ type Mode = "inline" | "pip" | "fullscreen" | "standalone";
 const INLINE_HEIGHT = 600; // the host's cap for inline cards
 let mode: Mode = standalone ? "standalone" : "inline";
 let panelsOpen = false;
+let hostConnected = false;
 
 function applyLayout() {
   const width = window.innerWidth;
@@ -148,6 +148,184 @@ function deckFromToolResult(result: {
   return null;
 }
 
+/**
+ * Keep the MCP host's model context informed of the user's latest canvas
+ * state so follow-up chat turns know the active `deckId`, `revision`, `mode`,
+ * layer breakdown, and HTML even before `read_canvas` is called.
+ */
+async function syncModelContext(deck: Deck) {
+  if (standalone || !hostConnected || !deck.id) return;
+  try {
+    const html = editor.exportHtml();
+    const includeFullHtml = html.length <= 30_000;
+    const slideLines = deck.slides.map((slide, sIdx) => {
+      const items = slide.components
+        .slice(0, 25)
+        .map((c) => {
+          const preview =
+            c.type === "text" || c.type === "input"
+              ? JSON.stringify((c.text ?? "").slice(0, 80))
+              : c.type;
+          return `  - [${c.type}] ${c.name} @(${Math.round(c.x)},${Math.round(c.y)}) ${Math.round(c.width)}x${Math.round(c.height)}: ${preview}`;
+        })
+        .join("\n");
+      return `Page ${sIdx + 1}: ${slide.name} (${slide.components.length} layers)\n${items}`;
+    });
+
+    const summaryText = [
+      `Active Canvas State (deckId: ${deck.id})`,
+      `Title: ${deck.title} | Mode: ${deck.mode ?? "free"} | Revision: ${deck.revision ?? 1} | Source: ${deck.source}`,
+      `Use read_canvas(deckId: "${deck.id}") to inspect full state and update_canvas(deckId: "${deck.id}", ...) to update this canvas in place without opening a duplicate card.`,
+      ...slideLines,
+      includeFullHtml ? `\nCurrent HTML:\n${html}` : "",
+    ]
+      .filter(Boolean)
+      .join("\n");
+
+    await app.updateModelContext({
+      content: [{ type: "text", text: summaryText }],
+      structuredContent: {
+        deckId: deck.id,
+        title: deck.title,
+        mode: deck.mode ?? "free",
+        revision: deck.revision ?? 1,
+        source: deck.source,
+        updatedAt: deck.updatedAt,
+      },
+    });
+  } catch {
+    // Host may not advertise updateModelContext capability; safe to ignore.
+  }
+}
+
+/**
+ * Live subscription to server-side deck updates (`update_canvas` or in-place
+ * `open_slide_canvas`). Uses Server-Sent Events on `/api/decks/:id/events`
+ * with a lightweight poll fallback if SSE is blocked or disconnects.
+ */
+let activeStreamId: string | null = null;
+let eventSource: EventSource | null = null;
+let pollTimer: number | undefined;
+let lastSyncedRevision = 0;
+let lastSyncedUpdatedAt = "";
+let pendingRemoteDeck: Deck | null = null;
+
+function recordDeckVersion(deck: Deck) {
+  if (typeof deck.revision === "number" && deck.revision > lastSyncedRevision) {
+    lastSyncedRevision = deck.revision;
+  }
+  if (deck.updatedAt && deck.updatedAt > lastSyncedUpdatedAt) {
+    lastSyncedUpdatedAt = deck.updatedAt;
+  }
+}
+
+function applyRemoteDeck(incoming: Deck) {
+  recordDeckVersion(incoming);
+  window.clearTimeout(autosave);
+  autosave = undefined;
+  const label = incoming.source === "agent" ? "Updated by assistant" : "Synced";
+  editor.setDeck(incoming, label);
+  void syncModelContext(incoming);
+}
+
+async function fetchAndApplyIfNewer(deckId: string) {
+  if (!serverBase || !deckId) return;
+  try {
+    const response = await fetch(`${serverBase}/api/decks/${encodeURIComponent(deckId)}`);
+    if (!response.ok) return;
+    const remote = (await response.json()) as Deck;
+    const remoteRev = remote.revision ?? 1;
+    const isNewer =
+      remoteRev > lastSyncedRevision ||
+      (remoteRev === lastSyncedRevision && remote.updatedAt > lastSyncedUpdatedAt && remote.source === "agent");
+    if (!isNewer) return;
+    if (inflight || autosave !== undefined) {
+      if (remote.source === "agent") {
+        pendingRemoteDeck = remote;
+      }
+      return;
+    }
+    applyRemoteDeck(remote);
+  } catch {
+    // transient network error
+  }
+}
+
+function watchDeck(deck: Deck) {
+  recordDeckVersion(deck);
+  const deckId = deck.id;
+  if (!deckId || !serverBase) return;
+  if (activeStreamId === deckId && (eventSource || pollTimer !== undefined)) return;
+
+  if (eventSource) {
+    eventSource.close();
+    eventSource = null;
+  }
+  if (pollTimer !== undefined) {
+    window.clearInterval(pollTimer);
+    pollTimer = undefined;
+  }
+  activeStreamId = deckId;
+
+  const startPollFallback = () => {
+    if (pollTimer !== undefined) return;
+    pollTimer = window.setInterval(() => {
+      if (activeStreamId === deckId) {
+        void fetchAndApplyIfNewer(deckId);
+      }
+    }, 3000);
+  };
+
+  if (typeof EventSource !== "undefined") {
+    try {
+      const es = new EventSource(`${serverBase}/api/decks/${encodeURIComponent(deckId)}/events`);
+      eventSource = es;
+      es.onmessage = (event) => {
+        try {
+          const payload = JSON.parse(event.data) as {
+            deckId?: string;
+            revision?: number;
+            updatedAt?: string;
+            source?: string;
+            deck?: Deck;
+          };
+          if (payload.deckId && payload.deckId !== activeStreamId) return;
+          const rev = payload.revision ?? 0;
+          const isNewer =
+            rev > lastSyncedRevision ||
+            (rev === lastSyncedRevision &&
+              Boolean(payload.updatedAt && payload.updatedAt > lastSyncedUpdatedAt) &&
+              payload.source === "agent");
+          if (!isNewer) return;
+
+          if (payload.deck) {
+            if ((inflight || autosave !== undefined) && payload.source !== "agent") {
+              recordDeckVersion(payload.deck);
+              return;
+            }
+            if (inflight) {
+              pendingRemoteDeck = payload.deck;
+              return;
+            }
+            applyRemoteDeck(payload.deck);
+          } else {
+            void fetchAndApplyIfNewer(deckId);
+          }
+        } catch {
+          // ignore malformed event
+        }
+      };
+      es.onerror = () => {
+        startPollFallback();
+      };
+    } catch {
+      startPollFallback();
+    }
+  } else {
+    startPollFallback();
+  }
+}
+
 /** Standalone: the deck id lives in the URL so a reload keeps your work. */
 function urlDeckId(): string | null {
   return new URLSearchParams(location.search).get("deck");
@@ -180,6 +358,7 @@ async function loadStandalone() {
   if (!deck) deck = await createStandaloneDeck({ sample: true });
   rememberDeckId(deck.id!);
   editor.setDeck(deck, deckSummary(deck));
+  watchDeck(deck);
 }
 
 /** What we send over the wire: the raw import is only needed until flattened. */
@@ -216,10 +395,18 @@ function putDeck(deck: Deck): Promise<Deck> {
         const body = (await response.json().catch(() => null)) as { error?: string } | null;
         throw new Error(body?.error ?? `Save failed (${response.status})`);
       }
-      return (await response.json()) as Deck;
+      const saved = (await response.json()) as Deck;
+      recordDeckVersion(saved);
+      editor.deck.revision = saved.revision;
+      return saved;
     } finally {
       inflight = null;
       if (queued === deck) queued = null;
+      if (!queued && pendingRemoteDeck) {
+        const nextRemote = pendingRemoteDeck;
+        pendingRemoteDeck = null;
+        applyRemoteDeck(nextRemote);
+      }
     }
   })();
   return inflight;
@@ -235,6 +422,7 @@ async function saveStandalone() {
   const saved = await putDeck(deck);
   editor.adoptId(saved.id!);
   rememberDeckId(saved.id!);
+  watchDeck(saved);
   editor.status = `Saved ${saved.updatedAt}`;
 }
 
@@ -250,6 +438,8 @@ async function saveHosted() {
   if (serverBase && deck.id) {
     const saved = await putDeck(deck);
     editor.adoptId(saved.id!);
+    watchDeck(saved);
+    void syncModelContext(saved);
     return;
   }
   const result = await app.callServerTool({ name: "save_deck", arguments: { deck } });
@@ -258,7 +448,12 @@ async function saveHosted() {
     throw new Error(text && "text" in text ? String(text.text) : "Save failed");
   }
   const saved = deckFromToolResult(result);
-  if (saved?.id) editor.adoptId(saved.id);
+  if (saved?.id) {
+    editor.adoptId(saved.id);
+    if (saved.revision) editor.deck.revision = saved.revision;
+    watchDeck(saved);
+    void syncModelContext(saved);
+  }
 }
 
 async function save() {
@@ -471,6 +666,8 @@ app.ontoolresult = (result) => {
   const deck = deckFromToolResult(result);
   if (deck) {
     editor.setDeck(deck, "Ready");
+    watchDeck(deck);
+    void syncModelContext(deck);
   }
 };
 
@@ -480,6 +677,7 @@ let autosave: number | undefined;
 editor.onChange = () => {
   window.clearTimeout(autosave);
   autosave = window.setTimeout(() => {
+    autosave = undefined;
     const run = standalone ? saveStandalone() : saveHosted();
     void run.catch(() => {
       /* surfaced on explicit Save */
@@ -494,6 +692,7 @@ async function start() {
   }
   editor.status = "Waiting for host…";
   await app.connect();
+  hostConnected = true;
   const context = app.getHostContext();
   setMode(context?.displayMode ?? "inline");
   if (context?.theme) {

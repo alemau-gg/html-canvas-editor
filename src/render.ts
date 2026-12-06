@@ -2,6 +2,128 @@ import { resolveComponentBorder } from "./color.ts";
 import { ANIMATION_KEYFRAMES } from "./html.ts";
 import type { SlideComponent } from "./types.ts";
 
+const SAFE_INLINE_TAGS = new Set([
+  "STRONG",
+  "B",
+  "EM",
+  "I",
+  "U",
+  "S",
+  "MARK",
+  "SMALL",
+  "SUB",
+  "SUP",
+  "CODE",
+  "A",
+  "BR",
+  "WBR",
+  "SPAN",
+]);
+
+const SAFE_INLINE_STYLE_PROPS = new Set([
+  "font-weight",
+  "font-style",
+  "font-size",
+  "font-family",
+  "color",
+  "background",
+  "background-color",
+  "text-decoration",
+  "text-decoration-line",
+  "letter-spacing",
+  "border-radius",
+  "padding",
+]);
+
+function normalizeInlineComparableText(value: string): string {
+  return value
+    .replace(/\u00a0/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export function stripInlineHtmlToText(html: string): string {
+  return html
+    .replace(/<br\s*\/?>/gi, "\n")
+    .replace(/<[^>]+>/g, "")
+    .replace(/&nbsp;/gi, " ")
+    .replaceAll("&lt;", "<")
+    .replaceAll("&gt;", ">")
+    .replaceAll("&quot;", '"')
+    .replaceAll("&#39;", "'")
+    .replaceAll("&amp;", "&");
+}
+
+function sanitizeInlineStyleAttr(rawStyle: string): string {
+  const kept: string[] = [];
+  for (const part of rawStyle.split(";")) {
+    const colon = part.indexOf(":");
+    if (colon <= 0) continue;
+    const prop = part.slice(0, colon).trim().toLowerCase();
+    const val = part.slice(colon + 1).trim();
+    if (!SAFE_INLINE_STYLE_PROPS.has(prop)) continue;
+    if (/url\s*\(|expression\s*\(|javascript:/i.test(val)) continue;
+    kept.push(`${prop}:${val}`);
+  }
+  return kept.join(";");
+}
+
+function sanitizeInlineNode(node: Node, doc: Document): Node | null {
+  if (node.nodeType === Node.TEXT_NODE) {
+    return doc.createTextNode(node.textContent ?? "");
+  }
+  if (!(node instanceof Element)) return null;
+  const tag = node.tagName.toUpperCase();
+  if (tag === "SCRIPT" || tag === "STYLE") return null;
+  if (tag === "BR" || tag === "WBR") {
+    return doc.createElement(tag.toLowerCase());
+  }
+  const frag = doc.createDocumentFragment();
+  for (const child of [...node.childNodes]) {
+    const cleanChild = sanitizeInlineNode(child, doc);
+    if (cleanChild) frag.append(cleanChild);
+  }
+  if (!SAFE_INLINE_TAGS.has(tag)) {
+    return frag;
+  }
+  const el = doc.createElement(tag.toLowerCase());
+  const rawStyle = node.getAttribute("style");
+  if (rawStyle) {
+    const cleanStyle = sanitizeInlineStyleAttr(rawStyle);
+    if (cleanStyle) el.setAttribute("style", cleanStyle);
+  }
+  if (tag === "A") {
+    const href = node.getAttribute("href") ?? "";
+    if (/^(https?:|mailto:|tel:|#|\/)/i.test(href.trim())) {
+      el.setAttribute("href", href.trim());
+    }
+  }
+  el.append(frag);
+  return el;
+}
+
+export function sanitizeInlineHtmlFragment(rawHtml: string): string | undefined {
+  if (!rawHtml || !/<[a-z]/i.test(rawHtml)) return undefined;
+  const template = document.createElement("template");
+  template.innerHTML = rawHtml;
+  const holder = document.createElement("div");
+  for (const child of [...template.content.childNodes]) {
+    const clean = sanitizeInlineNode(child, document);
+    if (clean) holder.append(clean);
+  }
+  const cleaned = holder.innerHTML.trim();
+  return /<(strong|b|em|i|u|s|mark|small|sub|sup|code|a|span)\b/i.test(cleaned) ? cleaned : undefined;
+}
+
+function canRenderInlineHtml(component: SlideComponent): boolean {
+  if (!component.html || !/<[a-z]/i.test(component.html)) return false;
+  if (!component.text) return true;
+  return (
+    normalizeInlineComparableText(stripInlineHtmlToText(component.html)) ===
+    normalizeInlineComparableText(component.text)
+  );
+}
+
 /**
  * DOM for one layer, shared by the editor canvas and the presenter so a slide
  * looks the same in both. Styling comes from `.el` in editor.css.
@@ -36,6 +158,13 @@ export function componentNode(component: SlideComponent, fillable = false): HTML
       text.placeholder = component.placeholder ?? "";
       text.spellcheck = false;
       text.setAttribute("aria-label", component.name);
+    } else if (!isInput && canRenderInlineHtml(component)) {
+      const template = document.createElement("template");
+      template.innerHTML = component.html!;
+      for (const child of [...template.content.childNodes]) {
+        const clean = sanitizeInlineNode(child, document);
+        if (clean) text.append(clean);
+      }
     } else {
       text.textContent = component.text ?? "";
       if (isInput) text.dataset.placeholder = component.placeholder ?? "";

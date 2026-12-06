@@ -4,7 +4,7 @@ import path from "node:path";
 import { htmlToDeck } from "./html.ts";
 import { pptxToDeck } from "./pptx-import.ts";
 import { sampleDeck } from "./sample.ts";
-import type { Deck, DeckSource } from "./types.ts";
+import type { CanvasMode, Deck, DeckSource } from "./types.ts";
 import { SLIDE_HEIGHT, SLIDE_WIDTH, emptyDeck, emptySlide } from "./types.ts";
 
 /**
@@ -20,9 +20,11 @@ const DECK_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const SNAPSHOT_TTL_MS = 15 * 60 * 1000;
 
 type Entry<T> = { value: T; expires: number };
+type DeckListener = (deck: Deck) => void;
 
 const decks = new Map<string, Entry<Deck>>();
 const snapshots = new Map<string, Entry<Deck>>();
+const listeners = new Map<string, Set<DeckListener>>();
 
 /**
  * Decks are also written to disk so a redeploy or restart does not lose a
@@ -61,8 +63,13 @@ function loadFromDisk() {
   for (const file of files) {
     try {
       const entry = JSON.parse(fs.readFileSync(path.join(dataDir, file), "utf8")) as Entry<Deck>;
-      if (entry?.value?.id && entry.expires > now) decks.set(entry.value.id, entry);
-      else fs.rmSync(path.join(dataDir, file), { force: true });
+      if (entry?.value?.id && entry.expires > now) {
+        entry.value.revision = entry.value.revision ?? 1;
+        entry.value.mode = entry.value.mode ?? "free";
+        decks.set(entry.value.id, entry);
+      } else {
+        fs.rmSync(path.join(dataDir, file), { force: true });
+      }
     } catch {
       // unreadable file: skip it
     }
@@ -86,7 +93,7 @@ function newId(): string {
   return randomUUID().replace(/-/g, "").slice(0, 20);
 }
 
-function normalize(deck: Deck, id: string, source: DeckSource): Deck {
+function normalize(deck: Deck, id: string, source: DeckSource, revision: number): Deck {
   if (!deck.slides?.length) {
     throw new Error("Deck needs at least one slide");
   }
@@ -96,6 +103,7 @@ function normalize(deck: Deck, id: string, source: DeckSource): Deck {
     width: deck.width && deck.width > 0 ? deck.width : SLIDE_WIDTH,
     height: deck.height && deck.height > 0 ? deck.height : SLIDE_HEIGHT,
     mode: deck.mode ?? "free",
+    revision,
     source,
     updatedAt: new Date().toISOString(),
     slides: deck.slides.map((slide, index) => ({
@@ -106,11 +114,27 @@ function normalize(deck: Deck, id: string, source: DeckSource): Deck {
   };
 }
 
+function notify(deck: Deck) {
+  if (!deck.id) return;
+  const set = listeners.get(deck.id);
+  if (!set?.size) return;
+  for (const listener of [...set]) {
+    try {
+      listener(deck);
+    } catch (error) {
+      console.error("Deck listener error:", error);
+    }
+  }
+}
+
 function put(deck: Deck): Deck {
   prune(decks, true);
   const entry = { value: deck, expires: Date.now() + DECK_TTL_MS };
+  // Re-insert so Map iteration order always reflects the most recent write.
+  decks.delete(deck.id!);
   decks.set(deck.id!, entry);
   persist(entry);
+  notify(deck);
   return deck;
 }
 
@@ -122,14 +146,27 @@ export const deckStore = {
     return decks.get(id)?.value;
   },
 
+  /** Return the most recently updated non-expired deck, if any. */
+  latest(): Deck | undefined {
+    prune(decks, true);
+    let newest: Deck | undefined;
+    for (const { value } of decks.values()) {
+      if (!newest || value.updatedAt >= newest.updatedAt) {
+        newest = value;
+      }
+    }
+    return newest;
+  },
+
   /** Store a deck under a fresh id (always; imports never reuse an id). */
   create(deck: Deck, source: DeckSource): Deck {
-    return put(normalize(deck, newId(), source));
+    return put(normalize(deck, newId(), source, 1));
   },
 
   /** Fresh single-slide deck. */
-  createBlank(title = "Untitled deck"): Deck {
+  createBlank(title = "Untitled deck", mode: CanvasMode = "free"): Deck {
     const deck = emptyDeck(title);
+    deck.mode = mode;
     deck.slides = [emptySlide("Slide 1")];
     return this.create(deck, "user");
   },
@@ -139,13 +176,24 @@ export const deckStore = {
   },
 
   /** Parse HTML (exported deck, single slide, or arbitrary page) into a new deck. */
-  createFromHtml(html: string, source: DeckSource): Deck {
-    return this.create(htmlToDeck(html), source);
+  createFromHtml(html: string, source: DeckSource, options?: { title?: string; mode?: CanvasMode }): Deck {
+    const parsed = htmlToDeck(html);
+    if (options?.title) parsed.title = options.title;
+    if (options?.mode) parsed.mode = options.mode;
+    return this.create(parsed, source);
   },
 
   /** Parse a .pptx into a new deck; every shape becomes a layer. */
-  async createFromPptx(bytes: Uint8Array, source: DeckSource, fallbackTitle?: string): Promise<Deck> {
-    return this.create(await pptxToDeck(bytes, fallbackTitle), source);
+  async createFromPptx(
+    bytes: Uint8Array,
+    source: DeckSource,
+    fallbackTitle?: string,
+    options?: { title?: string; mode?: CanvasMode },
+  ): Promise<Deck> {
+    const parsed = await pptxToDeck(bytes, fallbackTitle);
+    if (options?.title) parsed.title = options.title;
+    parsed.mode = options?.mode ?? parsed.mode ?? "slide";
+    return this.create(parsed, source);
   },
 
   /**
@@ -157,7 +205,25 @@ export const deckStore = {
   save(deck: Deck, source: DeckSource = "user"): Deck {
     const existing = this.get(deck.id);
     const id = existing?.id ?? (deck.id && ID_PATTERN.test(deck.id) ? deck.id : newId());
-    return put(normalize({ ...deck, rawHtml: deck.rawHtml }, id, source));
+    const nextRevision = Math.max(existing?.revision ?? 0, deck.revision ?? 0) + 1;
+    const mode = deck.mode ?? existing?.mode ?? "free";
+    return put(normalize({ ...deck, mode, rawHtml: deck.rawHtml }, id, source, nextRevision));
+  },
+
+  /** Subscribe to live updates for a specific deckId. Returns an unsubscribe function. */
+  subscribe(deckId: string, listener: DeckListener): () => void {
+    let set = listeners.get(deckId);
+    if (!set) {
+      set = new Set();
+      listeners.set(deckId, set);
+    }
+    set.add(listener);
+    return () => {
+      const current = listeners.get(deckId);
+      if (!current) return;
+      current.delete(listener);
+      if (current.size === 0) listeners.delete(deckId);
+    };
   },
 
   /** Immutable copy for a one-off download link. */

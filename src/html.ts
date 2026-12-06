@@ -27,6 +27,30 @@ function unescapeHtml(value: string): string {
     .replaceAll("&amp;", "&");
 }
 
+function normalizeComparableText(value: string): string {
+  return value
+    .replace(/\u00a0/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function sanitizeExportInlineHtml(html: string): string {
+  return html
+    .replace(/<script\b[\s\S]*?<\/script>/gi, "")
+    .replace(/<style\b[\s\S]*?<\/style>/gi, "")
+    .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "")
+    .replace(/javascript\s*:/gi, "");
+}
+
+function canExportInlineHtml(component: SlideComponent): boolean {
+  if (!component.html || !/<[a-z]/i.test(component.html)) return false;
+  if (!component.text) return true;
+  return (
+    normalizeComparableText(stripTags(component.html)) ===
+    normalizeComparableText(component.text)
+  );
+}
+
 /** djb2; enough to tell one export of a deck from the next. */
 function stampOf(value: string): string {
   let hash = 5381;
@@ -88,7 +112,10 @@ function renderComponent(component: SlideComponent): string {
   const common = `data-component="${component.type}" data-id="${component.id}" data-name="${escapeHtml(component.name)}" style="${escapeHtml(cssSize(component))}"`;
 
   if (component.type === "text") {
-    return `<div ${common}><div style="${escapeHtml(textCss(component))}">${escapeHtml(component.text ?? "")}</div></div>`;
+    const innerMarkup = canExportInlineHtml(component)
+      ? sanitizeExportInlineHtml(component.html!)
+      : escapeHtml(component.text ?? "");
+    return `<div ${common}><div style="${escapeHtml(textCss(component))}">${innerMarkup}</div></div>`;
   }
 
   if (component.type === "input") {
@@ -396,7 +423,14 @@ function parseExportedDeck(html: string): Deck | null {
       };
       if (type === "text") {
         const textStyle = unescapeHtml(inner.match(/style="([^"]*)"/)?.[1] ?? "");
-        component.text = inner
+        const innerContent = inner
+          .replace(/^\s*<div\b[^>]*>/i, "")
+          .replace(/<\/div>\s*$/i, "");
+        if (/<(?:strong|b|em|i|u|s|mark|small|sub|sup|code|a|span|br)\b/i.test(innerContent)) {
+          component.html = sanitizeExportInlineHtml(innerContent);
+        }
+        component.text = innerContent
+          .replace(/<br\s*\/?>/gi, "\n")
           .replace(/<[^>]+>/g, "")
           .replaceAll("&amp;", "&")
           .replaceAll("&lt;", "<")
@@ -465,11 +499,22 @@ function parseExportedDeck(html: string): Deck | null {
   };
 }
 
+function sectionLooksLikeSlide(sectionMarkup: string): boolean {
+  const openTag = sectionMarkup.match(/^\s*<section\b[^>]*>/i)?.[0] ?? "";
+  if (/\bdata-slide\b/i.test(openTag)) return true;
+  if (/class\s*=\s*["'][^"']*\bslide\b[^"']*["']/i.test(openTag)) return true;
+  const inline = attr(openTag, "style");
+  if (/\b(?:100vh|1080px|720px|1920px)\b/i.test(inline)) return true;
+  if (/aspect-ratio\s*:\s*16\s*\/\s*9/i.test(inline)) return true;
+  return false;
+}
+
 export function isSlideDeckMarkup(html: string): boolean {
   if (/\bdata-slide\b/i.test(html)) return true;
   if (/class\s*=\s*["'][^"']*\bslide\b[^"']*["']/i.test(html)) return true;
-  const sections = [...html.matchAll(/<section\b[^>]*>[\s\S]*?<\/section>/gi)];
-  return sections.length > 1 && !/<(main|article|nav|footer)\b/i.test(html);
+  const sections = [...html.matchAll(/<section\b[^>]*>[\s\S]*?<\/section>/gi)].map((m) => m[0]);
+  if (sections.length > 1 && sections.every(sectionLooksLikeSlide)) return true;
+  return false;
 }
 
 function splitSlideMarkup(html: string): string[] {
@@ -480,10 +525,8 @@ function splitSlideMarkup(html: string): string[] {
   ].map((match) => match[0]);
   if (slideDivs.length) return slideDivs;
 
-  // Only treat plain <section> tags as separate slides when the document is a multi-section slide deck,
-  // not a single-section or general webpage with <main>/<article>/<nav>/<footer>.
   const sections = [...html.matchAll(/<section\b[^>]*>[\s\S]*?<\/section>/gi)].map((m) => m[0]);
-  if (sections.length >= 1 && !/<(main|article|nav|footer|table|form)\b/i.test(html)) {
+  if (sections.length >= 1 && sections.every(sectionLooksLikeSlide)) {
     return sections;
   }
   return [html];
@@ -500,6 +543,13 @@ function stripTags(value: string): string {
     .replace(/[ \t]+/g, " ")
     .replace(/\n\s+/g, "\n")
     .trim();
+}
+
+function extractInlineHtmlMarkup(inner: string): string | undefined {
+  if (!/<(?:strong|b|em|i|u|s|mark|small|sub|sup|code|a|span|br)\b/i.test(inner)) {
+    return undefined;
+  }
+  return sanitizeExportInlineHtml(inner.trim());
 }
 
 function extractApproxSlide(markup: string, index: number): Slide {
@@ -523,7 +573,7 @@ function extractApproxSlide(markup: string, index: number): Slide {
 
   // Extract styled container cards/boxes if they have explicit backgrounds or borders
   let y = 80;
-  for (const boxMatch of cleaned.matchAll(/<(div|article|aside|header|footer|button|a)\b([^>]*)>([\s\S]*?)<\/\1>/gi)) {
+  for (const boxMatch of cleaned.matchAll(/<(div|section|article|aside|header|footer|button|a)\b([^>]*)>([\s\S]*?)<\/\1>/gi)) {
     const attrs = boxMatch[2] ?? "";
     const inline = attr(attrs, "style");
     if (!inline) continue;
@@ -552,25 +602,78 @@ function extractApproxSlide(markup: string, index: number): Slide {
     });
   }
 
+  // Extract block-level text elements, keeping inline children (<span>, <strong>, <em>, <a>, etc.)
+  // inside their parent text layer unless a leading badge/pill span is present.
   const texts = [
     ...cleaned.matchAll(
-      /<(h[1-6]|p|li|blockquote|button|label|span)([^>]*)>([\s\S]*?)<\/\1>/gi,
+      /<(h[1-6]|p|li|blockquote|button|label|dt|dd|th|td)\b([^>]*)>([\s\S]*?)<\/\1>/gi,
     ),
   ];
   for (const match of texts) {
-    const inner = match[3] ?? "";
-    // Skip wrapper spans that contain block tags
-    if (/<(div|p|h[1-6]|ul|ol|table)\b/i.test(inner)) continue;
-    const text = stripTags(inner);
-    if (text.length < 1) continue;
+    let inner = match[3] ?? "";
+    if (/<(div|p|h[1-6]|ul|ol|table|section|article)\b/i.test(inner)) continue;
     const tag = (match[1] ?? "p").toLowerCase();
     const attrs = match[2] ?? "";
     const inline = attr(attrs, "style");
     const slot = attr(attrs, "data-slot") || attr(attrs, "data-name");
+
+    let textX = px(styleValue(inline, "left"), 80);
+    const top = styleValue(inline, "top") ? px(styleValue(inline, "top"), y) : y;
+
+    // Check for a leading badge/pill span (e.g. <span class="badge">VERIFY</span>) inside a list item or row
+    const leadingSpanMatch = inner.match(
+      /^\s*<span\b([^>]*(?:class\s*=\s*["'][^"']*(?:badge|tag|pill|chip|status|label)[^"']*["']|background)[^>]*)>([\s\S]*?)<\/span>\s*/i,
+    );
+    if (leadingSpanMatch) {
+      const badgeAttrs = leadingSpanMatch[1] ?? "";
+      const badgeStyle = attr(badgeAttrs, "style");
+      const badgeText = stripTags(leadingSpanMatch[2] ?? "");
+      if (badgeText) {
+        const badgeW = px(styleValue(badgeStyle, "width"), Math.max(64, badgeText.length * 10 + 20));
+        const badgeH = px(styleValue(badgeStyle, "height"), 28);
+        const badgeBg = styleValue(badgeStyle, "background") || styleValue(badgeStyle, "background-color") || "#fef3c7";
+        const badgeColor = styleValue(badgeStyle, "color") || "#92400e";
+        const badgeRadius = styleValue(badgeStyle, "border-radius") ? px(styleValue(badgeStyle, "border-radius"), 6) : 6;
+        slide.components.push({
+          id: uid("container"),
+          type: "container",
+          name: attr(badgeAttrs, "class").split(/\s+/)[0] || "Badge",
+          x: textX,
+          y: top,
+          width: badgeW,
+          height: badgeH,
+          opacity: 1,
+          background: badgeBg,
+          borderRadius: badgeRadius,
+        });
+        slide.components.push({
+          id: uid("text"),
+          type: "text",
+          name: badgeText,
+          x: textX + 8,
+          y: top + 4,
+          width: badgeW - 8,
+          height: badgeH,
+          opacity: 1,
+          text: badgeText,
+          fontSize: px(styleValue(badgeStyle, "font-size"), 12),
+          fontWeight: Number(styleValue(badgeStyle, "font-weight")) || 700,
+          fontFamily: styleValue(badgeStyle, "font-family") || "Inter, system-ui, sans-serif",
+          color: badgeColor,
+          textAlign: "left",
+          lineHeight: 1.2,
+        });
+        textX += badgeW + 16;
+        inner = inner.slice(leadingSpanMatch[0].length);
+      }
+    }
+
+    const text = stripTags(inner);
+    if (text.length < 1) continue;
     const defaultSize =
       tag === "h1" ? 56 : tag === "h2" ? 40 : tag === "h3" ? 28 : tag === "h4" ? 24 : 22;
     const fontSize = px(styleValue(inline, "font-size"), defaultSize);
-    const fontWeight = Number(styleValue(inline, "font-weight")) || (tag.startsWith("h") ? 600 : 400);
+    const fontWeight = Number(styleValue(inline, "font-weight")) || (tag.startsWith("h") ? 600 : tag === "dt" || tag === "th" ? 600 : 400);
     const color = styleValue(inline, "color") || "#111827";
     const textAlign = (styleValue(inline, "text-align") as TextAlign) || "left";
     const fontStyle = styleValue(inline, "font-style") === "italic" ? "italic" : undefined;
@@ -584,24 +687,24 @@ function extractApproxSlide(markup: string, index: number): Slide {
     const border = styleValue(inline, "border") || undefined;
     const borderRadius = styleValue(inline, "border-radius") ? px(styleValue(inline, "border-radius"), 0) : undefined;
     const padding = styleValue(inline, "padding") ? px(styleValue(inline, "padding"), 0) : undefined;
-    const width = px(styleValue(inline, "width"), Math.max(320, (slide.width ?? SLIDE_WIDTH) - 160));
+    const availW = Math.max(320, (slide.width ?? SLIDE_WIDTH) - textX - 80);
+    const width = px(styleValue(inline, "width"), availW);
     const height = px(
       styleValue(inline, "height"),
       Math.max(48, Math.ceil(text.length / 48) * (fontSize + 12) + (padding ? padding * 2 : 0)),
     );
-    const x = px(styleValue(inline, "left"), 80);
-    const top = styleValue(inline, "top") ? px(styleValue(inline, "top"), y) : y;
 
     slide.components.push({
       id: uid("text"),
       type: "text",
       name: slot || tag,
-      x,
+      x: textX,
       y: top,
       width,
       height,
       opacity: Number(styleValue(inline, "opacity") || 1),
       text,
+      html: extractInlineHtmlMarkup(inner),
       fontSize,
       fontWeight,
       fontFamily: styleValue(inline, "font-family") || "Inter, system-ui, sans-serif",
