@@ -27,6 +27,15 @@ const INLINE_FORMATTING_TAGS = new Set([
   "WBR",
 ]);
 
+function isElementNode(node: Node | null | undefined): node is Element {
+  return Boolean(node && node.nodeType === 1);
+}
+
+function computedStyleOf(el: Element): CSSStyleDeclaration {
+  const view = el.ownerDocument?.defaultView ?? window;
+  return view.getComputedStyle(el);
+}
+
 function escapeInlineHtmlText(value: string): string {
   return value
     .replaceAll("&", "&amp;")
@@ -47,12 +56,14 @@ function applyTextTransform(value: string, textTransform: string): string {
 function nodesTextRect(nodes: Node[]): DOMRect | null {
   let union: DOMRect | null = null;
   for (const node of nodes) {
-    const range = document.createRange();
-    if (node.nodeType === Node.TEXT_NODE) {
+    const doc = node.ownerDocument ?? document;
+    const range = doc.createRange();
+    if (node.nodeType === 3) {
       if (!node.textContent?.trim()) continue;
       range.selectNodeContents(node);
-    } else if (node instanceof Element) {
-      if (node.tagName === "BR" || node.tagName === "WBR") continue;
+    } else if (isElementNode(node)) {
+      const tag = node.tagName.toUpperCase();
+      if (tag === "BR" || tag === "WBR") continue;
       range.selectNodeContents(node);
     } else {
       continue;
@@ -79,10 +90,11 @@ function nodesTextRect(nodes: Node[]): DOMRect | null {
  */
 function inlineLines(el: Element): { text: string; rect: DOMRect }[] {
   const lines: { text: string; rect: DOMRect }[] = [];
-  const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+  const doc = el.ownerDocument ?? document;
+  const walker = doc.createTreeWalker(el, NodeFilter.SHOW_TEXT);
   for (let node = walker.nextNode(); node; node = walker.nextNode()) {
     for (const word of (node.textContent ?? "").matchAll(/\S+/g)) {
-      const range = document.createRange();
+      const range = doc.createRange();
       range.setStart(node, word.index);
       range.setEnd(node, word.index + word[0].length);
       const rect = range.getBoundingClientRect();
@@ -123,7 +135,7 @@ function isInlineFormattingElement(child: Element): boolean {
   if (tag === "BR" || tag === "WBR") return true;
   if (!INLINE_FORMATTING_TAGS.has(tag)) return false;
   if (child.getAttribute("data-slot") || child.getAttribute("data-component")) return false;
-  const style = getComputedStyle(child);
+  const style = computedStyleOf(child);
   if (style.display !== "inline") return false;
   if (style.position === "absolute" || style.position === "fixed") return false;
   if (style.float && style.float !== "none") return false;
@@ -166,14 +178,14 @@ function serializeInlineNodes(
   const htmlParts: string[] = [];
 
   const walk = (node: Node, inheritedTransform: string) => {
-    if (node.nodeType === Node.TEXT_NODE) {
+    if (node.nodeType === 3) {
       const raw = node.textContent ?? "";
       const transformed = applyTextTransform(raw, inheritedTransform);
       textParts.push(transformed);
       htmlParts.push(escapeInlineHtmlText(transformed));
       return;
     }
-    if (!(node instanceof Element)) return;
+    if (!isElementNode(node)) return;
     const tag = node.tagName.toUpperCase();
     if (tag === "BR") {
       textParts.push("\n");
@@ -182,7 +194,7 @@ function serializeInlineNodes(
     }
     if (tag === "WBR") return;
 
-    const style = getComputedStyle(node);
+    const style = computedStyleOf(node);
     const transform = style.textTransform && style.textTransform !== "none" ? style.textTransform : inheritedTransform;
     const weight = Number.parseInt(style.fontWeight, 10) || parentWeight;
     const fontStyle = style.fontStyle || "normal";
@@ -452,7 +464,9 @@ function flattenSlideEl(root: Element, index: number, isSlideDeck = true): Slide
   const round = (value: number) => Math.round(value * 100) / 100;
   const add = (component: SlideComponent) => {
     const boxed = clampComponent(animation ? { ...component, animation } : component);
-    if (boxed.width < 8 || boxed.height < 4) return;
+    const minW = boxed.type === "container" ? 1 : 8;
+    const minH = boxed.type === "container" ? 1 : 4;
+    if (boxed.width < minW || boxed.height < minH) return;
     slide.components.push(boxed);
   };
 
@@ -591,32 +605,34 @@ function flattenSlideEl(root: Element, index: number, isSlideDeck = true): Slide
   };
 
   const visit = (el: Element, inheritedOpacity: number) => {
-    const style = getComputedStyle(el);
+    const style = computedStyleOf(el);
     const ownOpacity = Number.parseFloat(style.opacity);
     const opacity = inheritedOpacity * (Number.isFinite(ownOpacity) ? ownOpacity : 1);
     if (style.display === "none" || style.visibility === "hidden" || opacity <= 0.01) {
       return;
     }
     const rect = el.getBoundingClientRect();
-    if (rect.width < 4 || rect.height < 2) return;
+    if (rect.width < 1 || rect.height < 1 || (rect.width < 4 && rect.height < 4)) return;
     const box = mapRect(rect, rootRect, scaleX, scaleY);
     animation = detectAnimation(el, root, steps);
+    const tagUpper = el.tagName.toUpperCase();
 
-    if (el instanceof HTMLImageElement && el.src) {
+    if (tagUpper === "IMG" && (el as HTMLImageElement).src) {
+      const imgEl = el as HTMLImageElement;
       add({
         id: uid("image"),
         type: "image",
-        name: el.alt || "Image",
+        name: imgEl.alt || "Image",
         ...box,
         opacity: round(opacity),
-        src: el.src,
+        src: imgEl.src,
         objectFit: (style.objectFit as SlideComponent["objectFit"]) || "cover",
       });
       return;
     }
 
     // Inline icons/illustrations become image layers; text inside is skipped.
-    if (el instanceof SVGSVGElement) {
+    if (tagUpper === "SVG") {
       const src = svgToDataUri(el, style, rect);
       if (src) {
         add({
@@ -686,6 +702,48 @@ function flattenSlideEl(root: Element, index: number, isSlideDeck = true): Slide
         boxShadow: style.boxShadow && style.boxShadow !== "none" ? style.boxShadow : undefined,
       });
     }
+    if (el !== root && !hasBorder) {
+      if (bl > 0 && box.height >= 8) {
+        add({
+          id: uid("container"),
+          type: "container",
+          name: "Accent bar",
+          x: round(box.x),
+          y: round(box.y),
+          width: Math.max(2, round(bl * scale)),
+          height: round(box.height),
+          opacity: round(opacity),
+          background: cssColorValue(style.borderLeftColor),
+          borderRadius: round(Math.min(4, (Number.parseFloat(style.borderRadius) || 0) * scale)),
+        });
+      }
+      if (bb > 0 && box.width >= 16) {
+        add({
+          id: uid("container"),
+          type: "container",
+          name: "Divider",
+          x: round(box.x),
+          y: round(box.y + box.height - Math.max(1, bb * scale)),
+          width: round(box.width),
+          height: Math.max(1, round(bb * scale)),
+          opacity: round(opacity),
+          background: cssColorValue(style.borderBottomColor),
+        });
+      }
+      if (bt > 0 && box.width >= 16) {
+        add({
+          id: uid("container"),
+          type: "container",
+          name: "Divider",
+          x: round(box.x),
+          y: round(box.y),
+          width: round(box.width),
+          height: Math.max(1, round(bt * scale)),
+          opacity: round(opacity),
+          background: cssColorValue(style.borderTopColor),
+        });
+      }
+    }
 
     const elementChildren = [...el.children];
     const allChildrenInline =
@@ -707,9 +765,9 @@ function flattenSlideEl(root: Element, index: number, isSlideDeck = true): Slide
     };
 
     for (const node of [...el.childNodes]) {
-      if (node.nodeType === Node.TEXT_NODE) {
+      if (node.nodeType === 3) {
         currentRun.push(node);
-      } else if (node instanceof Element) {
+      } else if (isElementNode(node)) {
         if (isInlineFormattingElement(node)) {
           currentRun.push(node);
         } else {

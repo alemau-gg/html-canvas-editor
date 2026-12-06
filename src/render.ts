@@ -102,6 +102,19 @@ function sanitizeInlineNode(node: Node, doc: Document): Node | null {
   return el;
 }
 
+export function sanitizeInlineHtmlFragment(rawHtml: string): string | undefined {
+  if (!rawHtml || !/<[a-z]/i.test(rawHtml)) return undefined;
+  const template = document.createElement("template");
+  template.innerHTML = rawHtml;
+  const holder = document.createElement("div");
+  for (const child of [...template.content.childNodes]) {
+    const clean = sanitizeInlineNode(child, document);
+    if (clean) holder.append(clean);
+  }
+  const cleaned = holder.innerHTML.trim();
+  return /<(strong|b|em|i|u|s|mark|small|sub|sup|code|a|span)\b/i.test(cleaned) ? cleaned : undefined;
+}
+
 function canRenderInlineHtml(component: SlideComponent): boolean {
   if (!component.html || !/<[a-z]/i.test(component.html)) return false;
   if (!component.text) return true;

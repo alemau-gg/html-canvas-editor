@@ -259,10 +259,12 @@ export function clampComponent(component: SlideComponent, options?: ClampOptions
   const maxHeight = (typeof options === "object" && options?.maxHeight) || SLIDE_HEIGHT;
   const opacity = Math.max(0, Math.min(Number.isFinite(component.opacity) ? component.opacity : 1, 1));
   if (!boxed) {
+    const minW = component.type === "container" ? 1 : 8;
+    const minH = component.type === "container" ? 1 : 4;
     return {
       ...component,
-      width: Math.max(8, component.width),
-      height: Math.max(4, component.height),
+      width: Math.max(minW, component.width),
+      height: Math.max(minH, component.height),
       opacity,
     };
   }

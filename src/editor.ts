@@ -854,19 +854,21 @@ export class SlideEditor {
     if (!this.editing) return;
     const node = this.textNode();
     const text = node?.innerText.replace(/\u00a0/g, " ") ?? this.selected()?.text ?? "";
+    const html = node ? sanitizeInlineHtmlFragment(node.innerHTML) : undefined;
     this.editing = false;
     node?.removeAttribute("contenteditable");
     this.root.querySelector(".el.editing")?.classList.remove("editing");
     const selected = this.selected();
     if (!isTextual(selected)) return;
-    if (selected.text === text) {
+    if (selected.text === text && selected.html === html) {
       if (commitChange) this.renderOverlay();
       return;
     }
     if (commitChange) {
-      this.mutateSelected({ text }, "Edited text");
+      this.mutateSelected({ text, html }, "Edited text");
     } else {
       selected.text = text;
+      selected.html = html;
     }
   }
 
@@ -2544,7 +2546,7 @@ export class SlideEditor {
 
     if (textual) {
       this.bindField("prop-text", (value) => {
-        this.mutateSelected({ text: value }, "Edited text", false);
+        this.mutateSelected({ text: value, html: undefined }, "Edited text", false);
         const node = this.textNode();
         if (node) node.textContent = value;
       }, "input");
