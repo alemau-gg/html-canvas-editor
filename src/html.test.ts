@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { deckToHtml, htmlToDeck } from "./html.ts";
 import { sampleDeck } from "./sample.ts";
-import { defaultComponent, emptyDeck } from "./types.ts";
+import { arrowGeometry, defaultComponent, emptyDeck, renderArrowSvgMarkup, syncArrowBounds } from "./types.ts";
 
 test("round-trips the sample deck through HTML", () => {
   const original = sampleDeck();
@@ -301,4 +301,52 @@ test("round-trips component groupId via data-group attribute", () => {
   const restored = htmlToDeck(bare);
   assert.equal(restored.slides[0]!.components[0]?.groupId, "grp-card-1");
   assert.equal(restored.slides[0]!.components[1]?.groupId, "grp-card-1");
+});
+
+test("creates, bends, and round-trips arrow components through HTML", () => {
+  const deck = emptyDeck("Arrow Test");
+  const arrow = {
+    ...defaultComponent("arrow", 200, 180),
+    x1: 200,
+    y1: 200,
+    x2: 520,
+    y2: 280,
+    arrowStyle: "curved" as const,
+    arrowHeads: "both" as const,
+    arrowDash: "dashed" as const,
+    arrowCurve: -60,
+    strokeColor: "#D97706",
+    strokeWidth: 4,
+    text: "Key dependency",
+  };
+  const synced = syncArrowBounds(arrow);
+  const geom = arrowGeometry(synced);
+  assert.equal(geom.x1, 200);
+  assert.equal(geom.x2, 520);
+  assert.ok(synced.width >= 320);
+  assert.match(renderArrowSvgMarkup(synced).svg, /<svg[^>]+class="arrow-svg"/);
+
+  deck.slides[0]!.components = [arrow];
+  const exported = deckToHtml(deck);
+  assert.match(exported, /data-component-type="arrow"/);
+  assert.match(exported, /data-arrow-style="curved"/);
+  assert.match(exported, /data-arrow-heads="both"/);
+  assert.match(exported, /data-arrow-dash="dashed"/);
+
+  const bare = exported.replace(/<script type="application\/json" id="deck-data">[\s\S]*?<\/script>/, "");
+  const restored = htmlToDeck(bare);
+  const restoredArrow = restored.slides[0]!.components.find((c) => c.id === arrow.id);
+  assert.ok(restoredArrow);
+  assert.equal(restoredArrow.type, "arrow");
+  assert.equal(restoredArrow.x1, 200);
+  assert.equal(restoredArrow.y1, 200);
+  assert.equal(restoredArrow.x2, 520);
+  assert.equal(restoredArrow.y2, 280);
+  assert.equal(restoredArrow.arrowStyle, "curved");
+  assert.equal(restoredArrow.arrowHeads, "both");
+  assert.equal(restoredArrow.arrowDash, "dashed");
+  assert.equal(restoredArrow.arrowCurve, -60);
+  assert.equal(restoredArrow.strokeColor, "#D97706");
+  assert.equal(restoredArrow.strokeWidth, 4);
+  assert.equal(restoredArrow.text, "Key dependency");
 });

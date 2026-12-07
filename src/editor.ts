@@ -12,24 +12,38 @@ import { STEP_GAP_MS, animationValue, deckToHtml } from "./html.ts";
 import { Presenter } from "./presenter.ts";
 import type { FieldEdit } from "./presenter.ts";
 import { componentNode, ensureAnimationKeyframes, sanitizeInlineHtmlFragment, stripInlineHtmlToText } from "./render.ts";
-import type { AnimationEffect, BorderStyle, CanvasMode, LayerAnimation, TextAlign } from "./types.ts";
+import type {
+  AnimationEffect,
+  ArrowDash,
+  ArrowHeads,
+  ArrowStyle,
+  BorderStyle,
+  CanvasMode,
+  LayerAnimation,
+  TextAlign,
+} from "./types.ts";
 import type { Deck, Slide, SlideComponent } from "./types.ts";
 import {
   ANIMATION_EFFECTS,
   SLIDE_HEIGHT,
   SLIDE_WIDTH,
+  arrowGeometry,
   clampComponent,
   contentBounds,
   defaultComponent,
   emptySlide,
   isTextual,
+  renderArrowSvgMarkup,
   slideSize,
+  syncArrowBounds,
   uid,
 } from "./types.ts";
 import "./editor.css";
 
-export type Tool = "select" | "text" | "image" | "container" | "input";
+export type Tool = "select" | "text" | "image" | "container" | "input" | "arrow";
+export type InsertKind = "text" | "arrow" | "container" | "image" | "input" | "sticky" | "table" | "chart";
 type Handle = "n" | "s" | "e" | "w" | "ne" | "nw" | "se" | "sw";
+type ArrowHandle = "start" | "end" | "bend";
 
 const HANDLES: Handle[] = ["n", "s", "e", "w", "ne", "nw", "se", "sw"];
 const GRID = 8;
@@ -112,8 +126,9 @@ export class SlideEditor {
   private suppressThumbClick = false;
   private drag:
     | {
-        kind: "move" | "resize" | "pan" | "marquee";
+        kind: "move" | "resize" | "pan" | "marquee" | "arrow-handle";
         handle?: Handle;
+        arrowHandle?: ArrowHandle;
         startX: number;
         startY: number;
         origin: SlideComponent;
@@ -328,8 +343,45 @@ export class SlideEditor {
       this.fit();
     });
     this.root.querySelector("#add-text-btn")?.addEventListener("click", () => this.quickInsert("text"));
+    this.root.querySelector("#add-arrow-btn")?.addEventListener("click", () => this.quickInsert("arrow"));
     this.root.querySelector("#add-box-btn")?.addEventListener("click", () => this.quickInsert("container"));
     this.root.querySelector("#add-image-btn")?.addEventListener("click", () => this.quickInsert("image"));
+    this.root.querySelector("#topbar-text-smaller")?.addEventListener("click", () => this.scaleTextSize(-1));
+    this.root.querySelector("#topbar-text-larger")?.addEventListener("click", () => this.scaleTextSize(1));
+
+    const addMenuBtn = this.root.querySelector<HTMLButtonElement>("#add-menu-btn");
+    const addMenuPopover = this.root.querySelector<HTMLElement>("#add-menu-popover");
+    const closeAddMenu = () => {
+      if (!addMenuPopover || addMenuPopover.hidden) return;
+      addMenuPopover.hidden = true;
+      addMenuBtn?.setAttribute("aria-expanded", "false");
+    };
+    addMenuBtn?.addEventListener("click", (event) => {
+      event.stopPropagation();
+      if (!addMenuPopover) return;
+      const nextOpen = addMenuPopover.hidden;
+      addMenuPopover.hidden = !nextOpen;
+      addMenuBtn.setAttribute("aria-expanded", String(nextOpen));
+    });
+    addMenuPopover?.querySelectorAll<HTMLButtonElement>("[data-insert-kind]").forEach((tile) => {
+      tile.addEventListener("click", () => {
+        const kind = tile.dataset.insertKind as InsertKind | undefined;
+        closeAddMenu();
+        if (kind) this.quickInsert(kind);
+      });
+    });
+    window.addEventListener("pointerdown", (event) => {
+      const target = event.target as Node | null;
+      if (
+        addMenuPopover &&
+        !addMenuPopover.hidden &&
+        target &&
+        !addMenuPopover.contains(target) &&
+        !addMenuBtn?.contains(target)
+      ) {
+        closeAddMenu();
+      }
+    });
 
     this.root.querySelector("#layers-toggle-btn")?.addEventListener("click", () => {
       this.layersOpen = !this.layersOpen;
@@ -455,7 +507,7 @@ export class SlideEditor {
   private fit() {
     this.syncStageDimensions();
     const viewport = this.el("viewport");
-    const pad = 40;
+    const pad = 32;
     const width = viewport.clientWidth;
     const height = viewport.clientHeight;
     if (width < 40 || height < 40) return;
@@ -488,7 +540,7 @@ export class SlideEditor {
   private fitToWidth() {
     this.syncStageDimensions();
     const viewport = this.el("viewport");
-    const pad = 40;
+    const pad = 32;
     const width = viewport.clientWidth;
     const height = viewport.clientHeight;
     if (width < 40 || height < 40) return;
@@ -568,13 +620,20 @@ export class SlideEditor {
   private hitsAt(x: number, y: number): SlideComponent[] {
     return [...this.current().components]
       .reverse()
-      .filter(
-        (component) =>
-          x >= component.x &&
-          y >= component.y &&
-          x <= component.x + component.width &&
-          y <= component.y + component.height,
-      );
+      .filter((component) => {
+        if (
+          x < component.x ||
+          y < component.y ||
+          x > component.x + component.width ||
+          y > component.y + component.height
+        ) {
+          return false;
+        }
+        if (component.type === "arrow") {
+          return hitTestArrow(component, x, y);
+        }
+        return true;
+      });
   }
 
   private hit(x: number, y: number): SlideComponent | undefined {
@@ -591,6 +650,22 @@ export class SlideEditor {
       if (target.closest(".el.editing")) return;
       // Clicking outside commits the inline edit in place AND continues to select/act on what was clicked!
       this.finishTextEdit(true);
+    }
+
+    const arrowHandleNode = target.closest<HTMLElement>(".arrow-handle");
+    if (arrowHandleNode) {
+      const origin = this.selected();
+      if (!origin || origin.type !== "arrow") return;
+      this.drag = {
+        kind: "arrow-handle",
+        arrowHandle: (arrowHandleNode.dataset.arrowHandle as ArrowHandle) || "end",
+        startX: event.clientX,
+        startY: event.clientY,
+        origin: structuredClone(origin),
+        moved: false,
+      };
+      event.preventDefault();
+      return;
     }
 
     if (target.closest(".handle")) {
@@ -709,7 +784,12 @@ export class SlideEditor {
   private onPointerMove(event: PointerEvent) {
     if (!this.drag) {
       const target = event.target as HTMLElement | null;
-      if (target && this.el("viewport").contains(target) && !target.closest(".handle")) {
+      if (
+        target &&
+        this.el("viewport").contains(target) &&
+        !target.closest(".handle") &&
+        !target.closest(".arrow-handle")
+      ) {
         const point = this.clientToSlide(event);
         const hit = this.hit(point.x, point.y);
         this.setHovered(hit?.id ?? null);
@@ -750,6 +830,44 @@ export class SlideEditor {
     const dy = ((event.clientY - this.drag.startY) / Math.max(rect.height, 1)) * size.height;
     const slide = this.current();
 
+    if (this.drag.kind === "arrow-handle") {
+      const origin = this.drag.origin;
+      const index = slide.components.findIndex((component) => component.id === origin.id);
+      if (index < 0) return;
+      const ox1 = origin.x1 ?? origin.x + 16;
+      const oy1 = origin.y1 ?? origin.y + origin.height / 2;
+      const ox2 = origin.x2 ?? origin.x + origin.width - 16;
+      const oy2 = origin.y2 ?? origin.y + origin.height / 2;
+      const updated: SlideComponent = { ...slide.components[index]! };
+      if (this.drag.arrowHandle === "start") {
+        updated.x1 = snap(ox1 + dx, useGrid);
+        updated.y1 = snap(oy1 + dy, useGrid);
+      } else if (this.drag.arrowHandle === "end") {
+        updated.x2 = snap(ox2 + dx, useGrid);
+        updated.y2 = snap(oy2 + dy, useGrid);
+      } else if (this.drag.arrowHandle === "bend") {
+        const point = this.clientToSlide(event);
+        const chordDx = ox2 - ox1;
+        const chordDy = oy2 - oy1;
+        const len = Math.hypot(chordDx, chordDy) || 1;
+        const nx = -chordDy / len;
+        const ny = chordDx / len;
+        const midX = (ox1 + ox2) / 2;
+        const midY = (oy1 + oy2) / 2;
+        const perpDist = (point.x - midX) * nx + (point.y - midY) * ny;
+        const curve = Math.max(-360, Math.min(360, Math.round(perpDist * 2)));
+        updated.arrowCurve = Math.abs(curve) < 6 ? 0 : curve;
+        if (Math.abs(curve) >= 6 && (updated.arrowStyle ?? "straight") === "straight") {
+          updated.arrowStyle = "curved";
+        }
+      }
+      const synced = syncArrowBounds(updated);
+      slide.components[index] = synced;
+      this.updateArrowNode(synced);
+      this.renderOverlay();
+      return;
+    }
+
     if (this.drag.kind === "move") {
       // Snap the primary layer; the rest keep their offsets so the group
       // does not drift apart.
@@ -768,8 +886,23 @@ export class SlideEditor {
       for (const o of this.drag.origins ?? [origin]) {
         const index = slide.components.findIndex((component) => component.id === o.id);
         if (index < 0) continue;
-        slide.components[index] = { ...slide.components[index]!, x: o.x + gx, y: o.y + gy };
-        this.positionNode(slide.components[index]!);
+        const current = slide.components[index]!;
+        if (o.type === "arrow") {
+          const movedArrow = syncArrowBounds({
+            ...current,
+            x: o.x + gx,
+            y: o.y + gy,
+            x1: (o.x1 ?? o.x + 16) + gx,
+            y1: (o.y1 ?? o.y + o.height / 2) + gy,
+            x2: (o.x2 ?? o.x + o.width - 16) + gx,
+            y2: (o.y2 ?? o.y + o.height / 2) + gy,
+          });
+          slide.components[index] = movedArrow;
+          this.updateArrowNode(movedArrow);
+        } else {
+          slide.components[index] = { ...current, x: o.x + gx, y: o.y + gy };
+          this.positionNode(slide.components[index]!);
+        }
       }
     } else {
       const origin = this.drag.origin;
@@ -779,7 +912,11 @@ export class SlideEditor {
         resizeBox(origin, this.drag.handle!, dx, dy, useGrid),
         this.clampOpts(),
       );
-      this.positionNode(slide.components[index]!);
+      if (slide.components[index]!.type === "arrow") {
+        this.updateArrowNode(slide.components[index]!);
+      } else {
+        this.positionNode(slide.components[index]!);
+      }
     }
     this.renderOverlay();
   }
@@ -793,6 +930,29 @@ export class SlideEditor {
     el.style.top = `${component.y}px`;
     el.style.width = `${component.width}px`;
     el.style.height = `${component.height}px`;
+  }
+
+  /** Live-update an arrow DOM node (bounding box, SVG path, and midpoint label) during drag. */
+  private updateArrowNode(component: SlideComponent) {
+    const el = this.root.querySelector<HTMLElement>(`#slide .el[data-id="${component.id}"]`);
+    if (!el) return;
+    el.style.left = `${component.x}px`;
+    el.style.top = `${component.y}px`;
+    el.style.width = `${component.width}px`;
+    el.style.height = `${component.height}px`;
+    const { svg, geom } = renderArrowSvgMarkup(component);
+    const oldSvg = el.querySelector("svg");
+    if (oldSvg) {
+      const temp = document.createElement("div");
+      temp.innerHTML = svg;
+      const newSvg = temp.firstElementChild;
+      if (newSvg) oldSvg.replaceWith(newSvg);
+    }
+    const label = el.querySelector<HTMLElement>(".arrow-label");
+    if (label) {
+      label.style.left = `${Math.round((geom.midX - geom.x) * 10) / 10}px`;
+      label.style.top = `${Math.round((geom.midY - geom.y) * 10) / 10}px`;
+    }
   }
 
   private renderMarquee(rect: { x: number; y: number; width: number; height: number } | null) {
@@ -832,7 +992,15 @@ export class SlideEditor {
       return;
     }
     if (drag.moved) {
-      this.commit(drag.kind === "resize" ? "Resized" : (drag.origins?.length ?? 1) > 1 ? `Moved ${drag.origins!.length} layers` : "Moved");
+      const label =
+        drag.kind === "arrow-handle"
+          ? "Adjusted arrow"
+          : drag.kind === "resize"
+            ? "Resized"
+            : (drag.origins?.length ?? 1) > 1
+              ? `Moved ${drag.origins!.length} layers`
+              : "Moved";
+      this.commit(label);
       return;
     }
     // Clicking an already-selected text component a second time (without dragging)
@@ -869,8 +1037,17 @@ export class SlideEditor {
 
   private placeComponent(type: Exclude<Tool, "select">, x: number, y: number, pickImage = true) {
     const created = defaultComponent(type, 0, 0);
-    created.x = snap(x - created.width / 2, true);
-    created.y = snap(y - created.height / 2, true);
+    if (type === "arrow") {
+      const halfSpan = 130;
+      created.x1 = snap(x - halfSpan, true);
+      created.y1 = snap(y, true);
+      created.x2 = snap(x + halfSpan, true);
+      created.y2 = snap(y, true);
+      syncArrowBounds(created);
+    } else {
+      created.x = snap(x - created.width / 2, true);
+      created.y = snap(y - created.height / 2, true);
+    }
     this.current().components.push(clampComponent(created, this.clampOpts()));
     this.selectedId = created.id;
     this.tool = "select";
@@ -878,7 +1055,15 @@ export class SlideEditor {
       this.pendingImageId = created.id;
       this.el<HTMLInputElement>("file").click();
     }
-    this.commit(type === "text" ? "Added text" : type === "input" ? "Added input field" : `Added ${type}`);
+    this.commit(
+      type === "text"
+        ? "Added text"
+        : type === "arrow"
+          ? "Added arrow"
+          : type === "input"
+            ? "Added input field"
+            : `Added ${type}`,
+    );
     if (type === "text") this.startTextEdit({ selectAll: true });
     return created;
   }
@@ -951,13 +1136,17 @@ export class SlideEditor {
       const text = html ? stripInlineHtmlToText(html) : rawText.replace(/\n$/, "");
       comp.text = text;
       comp.html = html;
-      // Auto-expand box height if newly typed lines exceed current height
-      const pad = (comp.padding ?? 0) * 2;
-      const neededHeight = Math.ceil(node.scrollHeight + pad);
-      if (neededHeight > comp.height) {
-        comp.height = neededHeight;
-        wrap.style.height = `${comp.height}px`;
-        this.renderOverlay();
+      if (comp.type === "arrow") {
+        node.dataset.empty = text.trim() ? "false" : "true";
+      } else {
+        // Auto-expand box height if newly typed lines exceed current height
+        const pad = (comp.padding ?? 0) * 2;
+        const neededHeight = Math.ceil(node.scrollHeight + pad);
+        if (neededHeight > comp.height) {
+          comp.height = neededHeight;
+          wrap.style.height = `${comp.height}px`;
+          this.renderOverlay();
+        }
       }
       this.syncPropValues(comp);
       this.scheduleEmit();
@@ -1100,12 +1289,16 @@ export class SlideEditor {
 
     if (!comp || !isTextual(comp)) return;
     if (node) {
-      const pad = (comp.padding ?? 0) * 2;
-      const neededHeight = Math.ceil(node.scrollHeight + pad);
-      if (neededHeight > comp.height) {
-        comp.height = neededHeight;
-        const wrap = this.root.querySelector<HTMLElement>(`.el[data-id="${comp.id}"]`);
-        if (wrap) wrap.style.height = `${comp.height}px`;
+      if (comp.type === "arrow") {
+        node.dataset.empty = text.trim() ? "false" : "true";
+      } else {
+        const pad = (comp.padding ?? 0) * 2;
+        const neededHeight = Math.ceil(node.scrollHeight + pad);
+        if (neededHeight > comp.height) {
+          comp.height = neededHeight;
+          const wrap = this.root.querySelector<HTMLElement>(`.el[data-id="${comp.id}"]`);
+          if (wrap) wrap.style.height = `${comp.height}px`;
+        }
       }
     }
     comp.text = text;
@@ -1498,6 +1691,11 @@ export class SlideEditor {
         this.quickInsert("container");
         return;
       }
+      if (k === "a") {
+        event.preventDefault();
+        this.quickInsert("arrow");
+        return;
+      }
       if (k === "i") {
         event.preventDefault();
         this.quickInsert("image");
@@ -1522,7 +1720,7 @@ export class SlideEditor {
     const d = delta[event.key];
     if (d) {
       event.preventDefault();
-      this.mutateAll((c) => ({ x: c.x + d[0], y: c.y + d[1] }), "Nudged");
+      this.mutateAll((c) => translateComponentPatch(c, d[0], d[1]), "Nudged");
     }
   }
 
@@ -1534,8 +1732,7 @@ export class SlideEditor {
         {
           ...structuredClone(component),
           id: uid(component.type),
-          x: component.x + 24,
-          y: component.y + 24,
+          ...translateComponentPatch(component, 24, 24),
           name: `${component.name} copy`,
         },
         this.clampOpts(),
@@ -1607,21 +1804,208 @@ export class SlideEditor {
     this.selectedIds = this.selectedIds.filter((id) => ids.has(id));
   }
 
-  /** Insert an item near the center of the current page with a gentle cascade offset. */
-  private quickInsert(type: Exclude<Tool, "select">) {
+  /** Compute the center of the user's currently visible viewport in slide/page coordinates. */
+  getViewportCenterInSlideCoords(): { x: number; y: number } {
+    const viewport = this.el("viewport");
+    const vw = viewport.clientWidth || 960;
+    const vh = viewport.clientHeight || 600;
     const size = this.size();
-    const count = this.current().components.length;
-    const offset = (count % 6) * 24;
-    const cx = Math.round(size.width / 2 + offset);
-    const cy = Math.round(size.height / 2 + offset);
-    this.placeComponent(type, cx, cy, true);
+    const zoom = Math.max(0.05, this.zoom);
+    const rawX = (vw / 2 - this.panX) / zoom;
+    const rawY = (vh / 2 - this.panY) / zoom;
+    let cx = Math.round(Math.max(80, Math.min(size.width - 80, rawX)));
+    let cy =
+      this.deck.mode === "slide"
+        ? Math.round(Math.max(60, Math.min(size.height - 60, rawY)))
+        : Math.round(Math.max(60, rawY));
+    const components = this.current().components;
+    for (let attempt = 0; attempt < 6; attempt++) {
+      const collision = components.some(
+        (c) => Math.hypot(c.x + c.width / 2 - cx, c.y + c.height / 2 - cy) < 20,
+      );
+      if (!collision) break;
+      cx += 24;
+      cy += 24;
+    }
+    return { x: cx, y: cy };
+  }
+
+  /** Insert an item or preset right into the center of the user's current viewport. */
+  quickInsert(kind: InsertKind, atPoint?: { x: number; y: number }) {
+    const { x: cx, y: cy } = atPoint ?? this.getViewportCenterInSlideCoords();
+    if (kind === "text" || kind === "arrow" || kind === "container" || kind === "image" || kind === "input") {
+      this.placeComponent(kind, cx, cy, true);
+      return;
+    }
+    if (kind === "sticky") {
+      const note = defaultComponent("text", 0, 0);
+      note.name = "Callout note";
+      note.text = "Key takeaway or note";
+      note.width = 320;
+      note.height = 140;
+      note.x = snap(cx - note.width / 2, true);
+      note.y = snap(cy - note.height / 2, true);
+      note.background = "#fef3c7";
+      note.color = "#92400e";
+      note.borderColor = "#f59e0b";
+      note.borderWidth = 2;
+      note.borderStyle = "solid";
+      note.border = "2px solid #f59e0b";
+      note.borderRadius = 14;
+      note.padding = 18;
+      note.fontSize = 24;
+      note.fontWeight = 600;
+      this.current().components.push(clampComponent(note, this.clampOpts()));
+      this.selectedId = note.id;
+      this.commit("Added callout note");
+      this.startTextEdit({ selectAll: true });
+      return;
+    }
+    if (kind === "table") {
+      const gid = uid("grp");
+      const cols = 3;
+      const rows = 3;
+      const cellW = 180;
+      const cellH = 54;
+      const totalW = cols * cellW;
+      const totalH = rows * cellH;
+      const startX = snap(cx - totalW / 2, true);
+      const startY = snap(cy - totalH / 2, true);
+      const created: SlideComponent[] = [];
+      const headers = ["Column A", "Column B", "Column C"];
+      for (let r = 0; r < rows; r++) {
+        for (let c = 0; c < cols; c++) {
+          const isHeader = r === 0;
+          const cell = defaultComponent("text", startX + c * cellW, startY + r * cellH);
+          cell.groupId = gid;
+          cell.name = isHeader ? `Header ${c + 1}` : `Cell ${r},${c + 1}`;
+          cell.text = isHeader ? headers[c]! : r === 1 && c === 0 ? "Item 1" : r === 2 && c === 0 ? "Item 2" : "—";
+          cell.width = cellW;
+          cell.height = cellH;
+          cell.fontSize = 18;
+          cell.fontWeight = isHeader ? 700 : 500;
+          cell.color = isHeader ? "#0f172a" : "#334155";
+          cell.background = isHeader ? "#f1f5f9" : "#ffffff";
+          cell.borderColor = "#cbd5e1";
+          cell.borderWidth = 1;
+          cell.borderStyle = "solid";
+          cell.border = "1px solid #cbd5e1";
+          cell.borderRadius = 0;
+          cell.padding = 14;
+          created.push(clampComponent(cell, this.clampOpts()));
+        }
+      }
+      this.current().components.push(...created);
+      this.selectedIds = created.map((item) => item.id);
+      this.commit("Added table");
+      return;
+    }
+    if (kind === "chart") {
+      const gid = uid("grp");
+      const cardW = 460;
+      const cardH = 280;
+      const startX = snap(cx - cardW / 2, true);
+      const startY = snap(cy - cardH / 2, true);
+      const card = defaultComponent("container", startX, startY);
+      card.groupId = gid;
+      card.name = "Chart card";
+      card.width = cardW;
+      card.height = cardH;
+      card.background = "#ffffff";
+      card.borderColor = "#e2e8f0";
+      card.borderWidth = 1;
+      card.borderStyle = "solid";
+      card.border = "1px solid #e2e8f0";
+      card.borderRadius = 16;
+
+      const title = defaultComponent("text", startX + 24, startY + 20);
+      title.groupId = gid;
+      title.name = "Chart title";
+      title.text = "Quarterly Overview";
+      title.width = cardW - 48;
+      title.height = 36;
+      title.fontSize = 22;
+      title.fontWeight = 700;
+      title.color = "#0f172a";
+
+      const bars = [
+        { label: "Q1", h: 90, color: "#93c5fd" },
+        { label: "Q2", h: 135, color: "#60a5fa" },
+        { label: "Q3", h: 175, color: "#4469fc" },
+      ];
+      const barItems: SlideComponent[] = [];
+      bars.forEach((b, idx) => {
+        const bx = startX + 64 + idx * 120;
+        const by = startY + cardH - 52 - b.h;
+        const bar = defaultComponent("container", bx, by);
+        bar.groupId = gid;
+        bar.name = `Bar ${b.label}`;
+        bar.width = 72;
+        bar.height = b.h;
+        bar.background = b.color;
+        bar.borderStyle = "none";
+        bar.borderWidth = 0;
+        bar.border = undefined;
+        bar.borderRadius = 8;
+
+        const lbl = defaultComponent("text", bx, startY + cardH - 44);
+        lbl.groupId = gid;
+        lbl.name = `Label ${b.label}`;
+        lbl.text = b.label;
+        lbl.width = 72;
+        lbl.height = 28;
+        lbl.fontSize = 16;
+        lbl.fontWeight = 600;
+        lbl.textAlign = "center";
+        lbl.color = "#475569";
+        barItems.push(bar, lbl);
+      });
+
+      const all = [card, title, ...barItems].map((c) => clampComponent(c, this.clampOpts()));
+      this.current().components.push(...all);
+      this.selectedIds = all.map((c) => c.id);
+      this.commit("Added chart");
+      return;
+    }
+  }
+
+  /** Scale font size up or down on selected text items, or all text on the current page when none are selected. */
+  scaleTextSize(direction: -1 | 1) {
+    const selectedText = this.selectedAll().filter((c) => isTextual(c));
+    const targets =
+      selectedText.length > 0
+        ? selectedText
+        : this.current().components.filter((c) => isTextual(c));
+    if (!targets.length) {
+      this.status = "No text on this page to resize";
+      this.renderStatus();
+      return;
+    }
+    const targetIds = new Set(targets.map((c) => c.id));
+    const factor = direction > 0 ? 1.15 : 1 / 1.15;
+    const slide = this.current();
+    slide.components = slide.components.map((c) => {
+      if (!targetIds.has(c.id)) return c;
+      const oldSize = c.fontSize ?? (c.type === "arrow" ? 16 : 32);
+      const rawNext = Math.round(oldSize * factor);
+      const step = direction > 0 ? Math.max(2, rawNext - oldSize) : Math.min(-2, rawNext - oldSize);
+      const nextSize = Math.max(10, Math.min(200, oldSize + step));
+      if (c.type === "arrow") {
+        return { ...c, fontSize: nextSize };
+      }
+      const ratio = nextSize / Math.max(10, oldSize);
+      const nextHeight =
+        direction > 0 ? Math.max(c.height, Math.round(c.height * Math.min(1.18, ratio))) : c.height;
+      return clampComponent({ ...c, fontSize: nextSize, height: nextHeight }, this.clampOpts());
+    });
+    this.commit(direction > 0 ? "Larger text" : "Smaller text");
   }
 
   /** Import an HTML document or image file from disk. */
   private async importUserFile(file: File) {
     if (file.type.startsWith("image/")) {
-      const size = this.size();
-      const created = this.placeComponent("image", size.width / 2, size.height / 2, false);
+      const { x, y } = this.getViewportCenterInSlideCoords();
+      const created = this.placeComponent("image", x, y, false);
       this.pendingImageId = created.id;
       await this.assignImage(file);
       return;
@@ -1739,6 +2123,27 @@ export class SlideEditor {
       box.style.top = `${component.y}px`;
       box.style.width = `${component.width}px`;
       box.style.height = `${component.height}px`;
+      if (single && component.type === "arrow") {
+        box.style.borderStyle = "dashed";
+        box.style.borderColor = "rgba(68, 105, 252, 0.38)";
+        overlay.append(box);
+        const geom = arrowGeometry(component);
+        const handles: Array<{ kind: ArrowHandle; x: number; y: number; title: string }> = [
+          { kind: "start", x: geom.x1, y: geom.y1, title: "Drag arrow start" },
+          { kind: "bend", x: geom.midX, y: geom.midY, title: "Drag to curve arrow" },
+          { kind: "end", x: geom.x2, y: geom.y2, title: "Drag arrow tip" },
+        ];
+        for (const h of handles) {
+          const node = document.createElement("div");
+          node.className = `arrow-handle ${h.kind}`;
+          node.dataset.arrowHandle = h.kind;
+          node.title = h.title;
+          node.style.left = `${h.x}px`;
+          node.style.top = `${h.y}px`;
+          overlay.append(node);
+        }
+        continue;
+      }
       if (single) {
         for (const handle of HANDLES) {
           const node = document.createElement("div");
@@ -2014,7 +2419,7 @@ export class SlideEditor {
     if (primary && selected.length > 0) {
       if (isTextual(primary)) {
         entries.push({
-          label: "Edit text",
+          label: primary.type === "arrow" ? (primary.text ? "Edit arrow label" : "Add arrow label") : "Edit text",
           shortcut: "Enter",
           action: () => {
             this.selectedId = primary.id;
@@ -2069,6 +2474,7 @@ export class SlideEditor {
     } else {
       entries.push(
         { label: "Add text", shortcut: "T", action: () => this.placeComponent("text", point.x, point.y) },
+        { label: "Add arrow", shortcut: "A", action: () => this.placeComponent("arrow", point.x, point.y) },
         { label: "Add box", shortcut: "F", action: () => this.placeComponent("container", point.x, point.y) },
         { label: "Add picture", shortcut: "I", action: () => this.placeComponent("image", point.x, point.y) },
         { divider: true },
@@ -2302,8 +2708,12 @@ export class SlideEditor {
           `
             <div class="preset-grid-2">
               <button type="button" data-quick-add="text">+ Text</button>
+              <button type="button" data-quick-add="arrow">+ Arrow</button>
               <button type="button" data-quick-add="container">+ Box</button>
-              <button type="button" data-quick-add="image">+ Image</button>
+              <button type="button" data-quick-add="sticky">+ Callout</button>
+              <button type="button" data-quick-add="table">+ Table</button>
+              <button type="button" data-quick-add="chart">+ Chart</button>
+              <button type="button" data-quick-add="image">+ Picture</button>
               <button type="button" data-quick-add="input">+ Fill-in box</button>
             </div>
             <button class="btn wide" type="button" id="page-add-slide">+ Add blank page</button>
@@ -2328,8 +2738,8 @@ export class SlideEditor {
 
       props.querySelectorAll<HTMLButtonElement>("[data-quick-add]").forEach((btn) => {
         btn.addEventListener("click", () => {
-          const type = btn.dataset.quickAdd as Exclude<Tool, "select">;
-          if (type) this.quickInsert(type);
+          const kind = btn.dataset.quickAdd as InsertKind | undefined;
+          if (kind) this.quickInsert(kind);
         });
       });
 
@@ -2451,7 +2861,11 @@ export class SlideEditor {
                     <span class="quick-color-dot" style="background:${textHex}"></span>
                     <span>Text</span>
                     <input id="group-quick-color" type="color" value="${textHex}" />
-                  </label>`
+                  </label>
+                  <div class="quick-stepper" title="Scale text size">
+                    <button id="group-size-down" type="button" aria-label="Smaller text">A−</button>
+                    <button id="group-size-up" type="button" aria-label="Larger text">A+</button>
+                  </div>`
                 : ""
             }
             <label class="quick-color-chip" title="Fill color">
@@ -2586,16 +3000,18 @@ export class SlideEditor {
       );
       this.bindField("group-x", (value) => {
         const dx = Number(value) - bounds.x;
-        this.mutateAll((c) => ({ x: c.x + dx }), "Moved");
+        this.mutateAll((c) => translateComponentPatch(c, dx, 0), "Moved");
       });
       this.bindField("group-y", (value) => {
         const dy = Number(value) - bounds.y;
-        this.mutateAll((c) => ({ y: c.y + dy }), "Moved");
+        this.mutateAll((c) => translateComponentPatch(c, 0, dy), "Moved");
       });
       props.querySelector("#props-close-btn")?.addEventListener("click", () => {
         this.propsOpen = false;
         this.syncPanelsState();
       });
+      props.querySelector("#group-size-down")?.addEventListener("click", () => this.scaleTextSize(-1));
+      props.querySelector("#group-size-up")?.addEventListener("click", () => this.scaleTextSize(1));
       props.querySelector("#group-dup")?.addEventListener("click", () => this.duplicate());
       props.querySelector("#group-del")?.addEventListener("click", () => this.removeSelected());
       return;
@@ -2656,8 +3072,25 @@ export class SlideEditor {
 
         <div class="quick-bar">
           ${
-            textual
+            selected.type === "arrow"
               ? `
+            <label class="quick-color-chip" title="Arrow color">
+              <span class="quick-color-dot" style="background:${cssColorToHex(selected.strokeColor ?? "#4469fc")}"></span>
+              <span>Line</span>
+              <input id="quick-arrow-color" type="color" value="${cssColorToHex(selected.strokeColor ?? "#4469fc")}" />
+            </label>
+            <div class="quick-toggles">
+              <button class="quick-toggle" type="button" data-quick-arrow-style="straight" data-active="${(selected.arrowStyle ?? "straight") === "straight"}" title="Straight arrow" style="width:auto;padding:0 7px;font-size:11px">Straight</button>
+              <button class="quick-toggle" type="button" data-quick-arrow-style="curved" data-active="${selected.arrowStyle === "curved"}" title="Curved arrow" style="width:auto;padding:0 7px;font-size:11px">Curved</button>
+              <button class="quick-toggle" type="button" data-quick-arrow-style="elbow" data-active="${selected.arrowStyle === "elbow"}" title="Corner connector" style="width:auto;padding:0 7px;font-size:11px">Corner</button>
+            </div>
+            <div class="quick-toggles">
+              <button class="quick-toggle" type="button" data-quick-arrow-heads="end" data-active="${(selected.arrowHeads ?? "end") === "end"}" title="One-way arrow" style="width:auto;padding:0 7px;font-size:11px">→</button>
+              <button class="quick-toggle" type="button" data-quick-arrow-heads="both" data-active="${selected.arrowHeads === "both"}" title="Two-way arrow" style="width:auto;padding:0 7px;font-size:11px">↔</button>
+            </div>
+          `
+              : textual
+                ? `
             <label class="quick-color-chip" title="Text color">
               <span class="quick-color-dot" style="background:${textHex}"></span>
               <span>Text</span>
@@ -2705,10 +3138,80 @@ export class SlideEditor {
       </div>
 
       ${
+        selected.type === "arrow"
+          ? this.accordionHtml(
+              "arrow-style",
+              "Arrow & Connector",
+              TYPE_ICONS.arrow,
+              `
+                <div class="field">
+                  <label>Arrow shape</label>
+                  <div class="preset-grid-3">
+                    <button type="button" data-arrow-style="straight" data-active="${(selected.arrowStyle ?? "straight") === "straight"}">Straight</button>
+                    <button type="button" data-arrow-style="curved" data-active="${selected.arrowStyle === "curved"}">Curved</button>
+                    <button type="button" data-arrow-style="elbow" data-active="${selected.arrowStyle === "elbow"}">Corner</button>
+                  </div>
+                </div>
+                <div class="field">
+                  <label>Arrow ends</label>
+                  <div class="preset-grid-3">
+                    <button type="button" data-arrow-heads="end" data-active="${(selected.arrowHeads ?? "end") === "end"}">One way →</button>
+                    <button type="button" data-arrow-heads="both" data-active="${selected.arrowHeads === "both"}">Both ↔</button>
+                    <button type="button" data-arrow-heads="none" data-active="${selected.arrowHeads === "none"}">Line only</button>
+                  </div>
+                </div>
+                <div class="field">
+                  <label>Line pattern</label>
+                  <div class="preset-grid-3">
+                    <button type="button" data-arrow-dash="solid" data-active="${(selected.arrowDash ?? "solid") === "solid"}">Solid</button>
+                    <button type="button" data-arrow-dash="dashed" data-active="${selected.arrowDash === "dashed"}">Dashed</button>
+                    <button type="button" data-arrow-dash="dotted" data-active="${selected.arrowDash === "dotted"}">Dotted</button>
+                  </div>
+                </div>
+                <div class="field">
+                  <label>Thickness</label>
+                  <div class="preset-grid-4">
+                    ${[
+                      { label: "Thin", value: 2 },
+                      { label: "Medium", value: 3 },
+                      { label: "Thick", value: 5 },
+                      { label: "Bold", value: 8 },
+                    ]
+                      .map(
+                        (preset) =>
+                          `<button type="button" data-arrow-width="${preset.value}" data-active="${Math.round(selected.strokeWidth ?? 3) === preset.value}">${preset.label}</button>`,
+                      )
+                      .join("")}
+                  </div>
+                </div>
+                <div class="field">
+                  <label>Curve bend</label>
+                  <div class="range-row">
+                    <input id="prop-arrow-curve" type="range" min="-200" max="200" step="5" value="${Math.round(selected.arrowCurve ?? 0)}" />
+                    <button class="btn sm" id="prop-arrow-curve-reset" type="button">Straighten</button>
+                  </div>
+                </div>
+                ${colorControlHtml({
+                  id: "prop-arrow-color",
+                  label: "Line color",
+                  value: selected.strokeColor ?? "#4469fc",
+                  swatches,
+                  allowNone: false,
+                })}
+                <div class="field">
+                  <label>Label on arrow</label>
+                  <input id="prop-arrow-label" value="${escape(selected.text ?? "")}" placeholder="Optional label…" />
+                </div>
+              `,
+            )
+          : ""
+      }
+
+      ${
         textual
           ? this.accordionHtml(
               "text",
-              "Text & Font",
+              selected.type === "arrow" ? "Label Text & Font" : "Text & Font",
               SECTION_ICONS.text,
               `
                 ${
@@ -3018,6 +3521,86 @@ export class SlideEditor {
       this.pendingImageId = selected.id;
       this.el<HTMLInputElement>("file").click();
     });
+
+    if (selected.type === "arrow") {
+      const quickArrowColor = props.querySelector<HTMLInputElement>("#quick-arrow-color");
+      quickArrowColor?.addEventListener("input", () => this.previewSelected({ strokeColor: quickArrowColor.value }));
+      quickArrowColor?.addEventListener("change", () =>
+        this.mutateSelected({ strokeColor: quickArrowColor.value }, "Arrow color"),
+      );
+      props.querySelectorAll<HTMLButtonElement>("[data-quick-arrow-style], [data-arrow-style]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const style = (btn.dataset.quickArrowStyle ?? btn.dataset.arrowStyle) as ArrowStyle;
+          const patch: Partial<SlideComponent> = { arrowStyle: style };
+          if (style === "curved" && !selected.arrowCurve) patch.arrowCurve = -56;
+          if (style === "straight") patch.arrowCurve = 0;
+          this.mutateSelected(patch, "Arrow shape");
+        });
+      });
+      props.querySelectorAll<HTMLButtonElement>("[data-quick-arrow-heads], [data-arrow-heads]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const heads = (btn.dataset.quickArrowHeads ?? btn.dataset.arrowHeads) as ArrowHeads;
+          this.mutateSelected({ arrowHeads: heads }, "Arrow ends");
+        });
+      });
+      props.querySelectorAll<HTMLButtonElement>("[data-arrow-dash]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const dash = btn.dataset.arrowDash as ArrowDash;
+          this.mutateSelected({ arrowDash: dash }, "Arrow line pattern");
+        });
+      });
+      props.querySelectorAll<HTMLButtonElement>("[data-arrow-width]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          this.mutateSelected({ strokeWidth: Number(btn.dataset.arrowWidth) }, "Arrow thickness");
+        });
+      });
+      this.bindField(
+        "prop-arrow-curve",
+        (value) => {
+          const curve = Number(value);
+          this.previewSelected({
+            arrowCurve: curve,
+            arrowStyle: Math.abs(curve) > 4 ? "curved" : selected.arrowStyle,
+          });
+        },
+        "input",
+      );
+      this.bindField(
+        "prop-arrow-curve",
+        (value) => {
+          const curve = Number(value);
+          this.mutateSelected(
+            {
+              arrowCurve: curve,
+              arrowStyle: Math.abs(curve) > 4 ? "curved" : selected.arrowStyle,
+            },
+            "Arrow curve",
+          );
+        },
+        "change",
+      );
+      props.querySelector("#prop-arrow-curve-reset")?.addEventListener("click", () => {
+        this.mutateSelected({ arrowCurve: 0, arrowStyle: "straight" }, "Straightened arrow");
+      });
+      this.bindColorControl({
+        id: "prop-arrow-color",
+        label: "Line color",
+        onPreview: (color) => this.previewSelected({ strokeColor: color }),
+        onCommit: (color, label) => this.mutateSelected({ strokeColor: color }, label),
+      });
+      this.bindField(
+        "prop-arrow-label",
+        (value) => {
+          this.mutateSelected({ text: value, html: undefined }, "Arrow label", false);
+          const node = this.textNode();
+          if (node) {
+            node.textContent = value;
+            node.dataset.empty = value.trim() ? "false" : "true";
+          }
+        },
+        "input",
+      );
+    }
 
 
 
@@ -3361,6 +3944,7 @@ export class SlideEditor {
 
 const TYPE_LABELS: Record<SlideComponent["type"], string> = {
   text: "Text",
+  arrow: "Arrow",
   container: "Box",
   image: "Picture",
   input: "Fill-in box",
@@ -3369,6 +3953,7 @@ const TYPE_LABELS: Record<SlideComponent["type"], string> = {
 
 const TYPE_ICONS: Record<SlideComponent["type"], string> = {
   text: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M5 6h14M12 6v13" /></svg>',
+  arrow: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6" /></svg>',
   container: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="3" /></svg>',
   image: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2.5" /><path d="m7 14 3.5-3.5 6.5 6.5" /><circle cx="8.5" cy="8.5" r="1.3" fill="currentColor" /></svg>',
   input: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" aria-hidden="true"><rect x="3" y="6" width="18" height="12" rx="2" /><path d="M7 10v4" /></svg>',
@@ -3606,6 +4191,69 @@ function readFile(file: File): Promise<string> {
     reader.onerror = () => reject(reader.error);
     reader.readAsDataURL(file);
   });
+}
+
+function translateComponentPatch(component: SlideComponent, dx: number, dy: number): Partial<SlideComponent> {
+  if (component.type === "arrow") {
+    return {
+      x: component.x + dx,
+      y: component.y + dy,
+      x1: (component.x1 ?? component.x + 16) + dx,
+      y1: (component.y1 ?? component.y + component.height / 2) + dy,
+      x2: (component.x2 ?? component.x + component.width - 16) + dx,
+      y2: (component.y2 ?? component.y + component.height / 2) + dy,
+    };
+  }
+  return { x: component.x + dx, y: component.y + dy };
+}
+
+function hitTestArrow(component: SlideComponent, x: number, y: number): boolean {
+  const geom = arrowGeometry(component);
+  // Check label badge near midpoint if present
+  if ((component.text ?? "").trim()) {
+    if (Math.abs(x - geom.midX) <= 64 && Math.abs(y - geom.midY) <= 24) return true;
+  }
+  const style = component.arrowStyle ?? "straight";
+  const tol = Math.max(16, (component.strokeWidth ?? 3) * 2.5);
+  if (style === "elbow") {
+    const horiz = Math.abs(geom.x2 - geom.x1) >= Math.abs(geom.y2 - geom.y1);
+    if (horiz) {
+      const mx = (geom.x1 + geom.x2) / 2;
+      return (
+        distToSegment(x, y, geom.x1, geom.y1, mx, geom.y1) <= tol ||
+        distToSegment(x, y, mx, geom.y1, mx, geom.y2) <= tol ||
+        distToSegment(x, y, mx, geom.y2, geom.x2, geom.y2) <= tol
+      );
+    }
+    const my = (geom.y1 + geom.y2) / 2;
+    return (
+      distToSegment(x, y, geom.x1, geom.y1, geom.x1, my) <= tol ||
+      distToSegment(x, y, geom.x1, my, geom.x2, my) <= tol ||
+      distToSegment(x, y, geom.x2, my, geom.x2, geom.y2) <= tol
+    );
+  }
+  const steps = 16;
+  let prevX = geom.x1;
+  let prevY = geom.y1;
+  for (let i = 1; i <= steps; i++) {
+    const t = i / steps;
+    const mt = 1 - t;
+    const px = mt * mt * geom.x1 + 2 * mt * t * geom.ctrlX + t * t * geom.x2;
+    const py = mt * mt * geom.y1 + 2 * mt * t * geom.ctrlY + t * t * geom.y2;
+    if (distToSegment(x, y, prevX, prevY, px, py) <= tol) return true;
+    prevX = px;
+    prevY = py;
+  }
+  return false;
+}
+
+function distToSegment(px: number, py: number, x1: number, y1: number, x2: number, y2: number): number {
+  const dx = x2 - x1;
+  const dy = y2 - y1;
+  const lenSq = dx * dx + dy * dy;
+  if (lenSq < 0.001) return Math.hypot(px - x1, py - y1);
+  const t = Math.max(0, Math.min(1, ((px - x1) * dx + (py - y1) * dy) / lenSq));
+  return Math.hypot(px - (x1 + t * dx), py - (y1 + t * dy));
 }
 
 function resizeBox(

@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import JSZip from "jszip";
 import type { Deck, LayerAnimation, Slide, SlideComponent } from "./types.ts";
-import { SLIDE_HEIGHT, SLIDE_WIDTH } from "./types.ts";
+import { SLIDE_HEIGHT, SLIDE_WIDTH, renderArrowSvgMarkup, syncArrowBounds } from "./types.ts";
 
 /**
  * Deck → .pptx, written as Office Open XML directly.
@@ -161,6 +161,19 @@ async function renderSlide(slide: Slide, index: number, media: MediaStore, zip: 
 
   for (const component of slide.components) {
     const spid = nextId++;
+    if (component.type === "arrow") {
+      const synced = syncArrowBounds(component);
+      const { svg } = renderArrowSvgMarkup(synced);
+      const svgSrc = "data:image/svg+xml;base64," + Buffer.from(svg, "utf8").toString("base64");
+      const image = await media.image({ ...synced, type: "image", src: svgSrc, objectFit: "contain" });
+      if (image) {
+        const rid = `rId${nextRel++}`;
+        rels.push(`<Relationship Id="${rid}" Type="${REL}/image" Target="../media/${image.name}"/>`);
+        shapes.push(picture({ ...synced, type: "image", src: svgSrc, objectFit: "contain", border: undefined }, spid, rid, image));
+        refs.push({ spid, kind: "pic", animation: component.animation });
+      }
+      continue;
+    }
     if (component.type === "image") {
       const image = await media.image(component);
       if (!image) continue;
