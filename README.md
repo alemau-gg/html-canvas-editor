@@ -1,279 +1,185 @@
-# Slide canvas
+# HTML & Slide Canvas Editor (`html-canvas-editor`)
 
-Figma-like **16:9 slide editor** for HTML decks and PowerPoint files. The agent can drop a first draft in; you move type, frames, and images without another prompt. Attach an `.html` or a `.pptx` — both open as the same editable layers, and either can be downloaded as HTML (animations included) or as `.pptx`.
+An interactive **HTML & Slide Canvas Editor** MCP App for Langdock that lets non-technical users visually edit any HTML document (reports, dashboards, one-pagers in unboxed **Page** mode) or 16:9 presentation decks (in **Slide** mode) directly inside Langdock chat with **bidirectional live sync**.
 
-This is a standalone MCP App. Same pattern as the Camunda canvas: a real iframe UI plus `/mcp`.
+Attach an `.html` or `.pptx` file in chat (or ask the assistant to generate one) and open it in the visual canvas. You can click any text or table cell to edit inline, add or remove table rows and columns, drag and resize elements, draw arrows and connectors, group cards with their contents, style any selected element from the contextual **Style** side menu, and collaborate live with the AI assistant on the same canvas without spawning duplicate cards.
 
-## What you get
+---
 
-| URL | Purpose |
-| --- | --- |
-| `/` or `/canvas` | The editor (standalone; `?deck=<id>` keeps your deck across reloads) |
-| `/download/:snapshotId` | Deck download, 15 minute link |
-| `/mcp` | Streamable HTTP MCP endpoint for Langdock |
-| `/health` | Health check |
+## Key Capabilities
 
-## MCP surface
+### 1. Two Canvas Modes
+- **Page Mode (`free`, default)**: Unboxed, auto-growing canvas for reports, dashboards, one-pagers, and arbitrary HTML documents (`1280px` natural layout width, automatic fit-to-width zoom for tall documents, no clipping).
+- **Slide Mode (`slide`)**: Clips to 16:9 (`1920×1080`) presentation slide bounds with `24px` breathing room around the slide frame, a multi-slide filmstrip, full-screen presenter mode, and native `.pptx` PowerPoint import/export.
 
-Deliberately small so the model picks the right one:
+### 2. Friendly Visual Editing for Non-Technical Users
+Designed with approachable, jargon-free controls (no CSS, DOM, or hex/px terminology required):
+- **Minimal Topbar & Contextual Auto-Opening `Style` Side Menu**:
+  - **Left cluster**: **Mode** pill (`Page` / `Slide`), **`+ Add ▾`** popover button, and **Undo / Redo** (with the document title hidden from the top-left bar for a distraction-free workspace).
+  - **Right cluster**: **Zoom** (`−`, `%`, `+`), clearly labeled **`Layers`** and **`Style`** buttons, and **`Export ▾`** (`HTML` / `PowerPoint (.pptx)`).
+  - **Contextual `Style` Inspector**: Clicking any element on the canvas automatically opens the floating right-hand **`Style`** side menu (overlaying cleanly so it never squeezes or shifts the canvas), organized into collapsible cards (`Table + Selected Cell`, `Text & Font` with 1-click `A−` / `A+` scaling, `Color & Background`, `Border, Corners & Shadow`, `Arrow & Connector`, `Layout & Size`). Clicking empty canvas or pressing `Escape` closes it automatically.
+- **First-class inline text editing**: Click an already-selected text element (or double-click / press `Enter`) to type directly on the canvas with the caret placed at the exact clicked character. Includes live auto-save on every keystroke, auto-expanding height so new lines never clip, and `⌘/Ctrl+B`, `⌘/Ctrl+I`, `⌘/Ctrl+U` inline formatting.
+- **First-class interactive tables**:
+  - Clicking any cell in a table selects the table with that cell as the primary selection; clicking the cell again or double-clicking edits the cell text inline.
+  - Selecting a table reveals a floating **`Table R×C`** action bar above the table (`+ Row`, `− Row`, `+ Column`, `− Column`), a dedicated **Table + Selected Cell** card at the top of the **`Style`** side menu, and row/column actions in the right-click context menu.
+- **Expandable `+ Add ▾` menu & Viewport-Centered Placement**: Add **Text**, **Arrow**, **Box / Card**, **Picture**, **Callout note**, or **Table** (in a clean 3×2 grid) directly into the center of your current viewport, with automatic `+24, +24` cascade offset when adding multiple items.
+- **Interactive Arrows & Connectors**: Point-to-point or curved connectors with draggable **Start**, **Bend**, and **End** handles on the canvas, `Straight / Curved / Corner` path styles, single or double arrowheads, solid/dashed/dotted line patterns, color/thickness controls, and inline midpoint labels.
+- **Grouping & Right-Click Context Menu**: Group multiple items (`⌘/Ctrl+G`, `⇧⌘/Ctrl+G` to ungroup) or right-click a container and choose **Group card & contents** so cards and their inner text move, duplicate, and delete together. Right-click anywhere for quick actions (`Edit text`, table row/column controls, `Group items` / `Group card & contents` / `Ungroup`, `Duplicate`, `Bring to front`, `Bring forward`, `Send backward`, `Send to back`, `Style…`, `Delete`, and canvas actions).
 
-- `open_slide_canvas` — the only tool needed to start or continue. Pass an
-  attached `.html` as `file` (Langdock resolves chat attachments into
-  `{ fileName, mimeType, base64 }` via `format: "file"`, see
-  [file input](https://docs.langdock.com/en/using-langdock/guides/integrations/mcp/mcp-file-input)),
-  inline `html`, a `deckId` to reopen, or nothing for a blank deck. The canvas
-  renders with the deck loaded and returns its `deckId`.
-- `export_slides_html` — `deckId` → presentable HTML plus a `resource_link` to
-  `file:///slides/<deckId>.html`. Reading that resource makes Langdock attach
-  the file ([MCP file outputs](https://docs.langdock.com/en/using-langdock/guides/integrations/mcp/mcp-file-outputs)).
-- `save_deck` — app-only (`_meta.ui.visibility: ["app"]`); fallback save path
-  for the canvas. Not for the model.
+### 3. Bidirectional MCP Sync
+The assistant and user collaborate on the same live deck (`deckId`):
+1. **Open once (`open_slide_canvas`)**: Opens the interactive canvas widget in chat from raw HTML, an attached `.html` or `.pptx` file, or a blank page/slide, returning a `deckId`.
+2. **Read live user edits (`read_canvas`)**: User edits auto-save immediately to the server (`PUT /api/decks/:id` and `ui/update-model-context`). Before making follow-up changes, the assistant calls `read_canvas(deckId)` to inspect the user's latest text and layout changes.
+3. **Push targeted AI updates in place (`update_canvas`)**: The assistant calls `update_canvas(deckId, ...)` to update the existing deck in place. The open canvas widget subscribes to Server-Sent Events (`GET /api/decks/:id/events`) and applies the agent's update live on screen without opening a duplicate widget card.
 
-The canvas normally saves with a direct `PUT /api/decks/:id` to this server
-rather than through `save_deck`: tool calls from an app go through the host's
-API, and Langdock rejects inputs over 1 MB (`Input too large`), which any deck
-with inline images exceeds. Same for downloads (`POST /api/snapshots`).
+---
 
-Attach a slide in chat and say "open this in the canvas" — one tool call.
+## Prerequisites
 
-### Isolation
+- **Node.js** 20+
+- **pnpm**
 
-MCP hosts call this server statelessly and send no per-conversation identity,
-so every deck gets a server-minted id and **all** state is keyed by it. There
-is no "current deck": a caller only reaches a deck whose id they were given.
-Imports always mint a new id (exported files carry none). Decks are kept for
-7 days, in memory and on disk (`DATA_DIR`, default `./data`; on Railway a
-volume at `/data`), so a restart or redeploy keeps everyone's edits.
+---
 
-## Download inside Langdock
+## Setup & Run
 
-Langdock mounts the app in a sandbox without `allow-downloads`, so a plain
-`<a download>` is a no-op there. The HTML and PPTX buttons therefore post the deck
-on screen to `/api/snapshots` and asks the host to open `/download/:id` in a
-new tab; it does not wait on a save. The server injects its public URL into the
-app HTML for this; set `PUBLIC_URL` if it sits behind a proxy that hides the
-host (Railway is detected automatically).
-
-## Import fidelity
-
-Imported HTML is flattened in the browser into real layers (text, image,
-frame) using computed layout, so any slide becomes editable — not just decks
-exported from here. Inside Langdock's sandbox a nested iframe is opaque, so the
-flatten runs in a Shadow DOM container instead. Translucent colours, gradients
-and opacity are preserved; hidden "presentation mode" slides are recovered;
-nav/controls are dropped; iframe shell pages are unwrapped; inline `<svg>`
-becomes an image layer with its computed colours baked in.
-
-The shadow container has to stand in for the document: `:root`, `html` and
-`body` selectors are rewritten to the wrapper (otherwise every `var(--…)`
-defined on `:root` silently falls back and the deck loses its theme),
-`<html>`/`<body>` attributes such as `data-theme` are copied over, `vw`/`vh`
-are pinned to 1920×1080 and `rem` to the deck's own `html { font-size }`.
-Known gap: `::before`/`::after` pseudo-elements are not captured.
-
-Interactive presentation files (stage + thumbnail rail + nav script) are
-handled as decks, not as apps: thumbnails and rails are excluded (by ancestor
-and by geometry — a slide is big and roughly 16:9), every slide gets the
-`active`/`current`-style classes its script would have added so gated content
-shows, per-word reveal `<span>`s collapse back into one heading, and type is
-scaled with the geometry when the stage is narrower than 1920px.
-
-A run of inline text that wraps (an accent `<span>` breaking onto the next
-line) becomes one layer per rendered line, placed where that line sits;
-its bounding box covers both lines, so a single layer would re-wrap on top
-of its neighbours.
-
-The canvas is static, so a slide is imported in its **final state**: CSS
-animations jump to their last keyframe, known build-step markup (`.fragment`,
-`.frag`, `[data-step]`, AOS, …) gets its "shown" classes (`.on` included), any
-transition the deck forces with its own `!important` is finished before
-measuring, and anything still laid out
-but invisible is treated as an unfired step and revealed in place (entrance
-offsets undone, layout transforms such as `translate(-50%, -50%)` kept).
-`display: none` stays hidden.
-
-### Animations: preserved, lightly editable
-
-Before anything is frozen, every element's start state is recorded (opacity,
-transform, declared animation/transition timing). The difference to the final
-state gives each layer a small declarative `animation`:
-`{ effect, delay, duration, step? }` with `effect` one of `fade`, `fade-up`,
-`fade-down`, `fade-left`, `fade-right`, `scale`, and `step` for click-revealed
-build steps. A card that fades in fades its text with it (nearest animated
-ancestor wins).
-
-- **Editor**: animated layers carry a `▶` badge (`▶2` = build step 2).
-  The agent builds the animations; the editor only fixes the last mile:
-  - one layer: *Effect* (None or one of the six effects), *Start* (with the
-    slide or on click) and its *Click* number;
-  - several layers: *Appear one by one* gives them click steps in reading
-    order (top to bottom, then left to right); a layer inside another
-    selected one (a card's text) appears with it. *Remove animations* clears
-    the selection;
-  - no selection: *Remove all animations* clears the slide (undo brings
-    them back), for imports that recorded motion nobody meant.
-
-  Timing (delay, duration) and easing are deliberately not exposed.
-  **▶ Play** in the top bar (on every surface, chat card included) replays the
-  current slide's animations and turns into **Stop** while they run. It is
-  greyed out on slides with nothing animated.
-- **Export**: keyframes plus one rule per animated layer, run when the slide
-  becomes active; build steps are revealed click by click (Play in the editor
-  sequences them 450 ms apart instead); all off for print and
-  `prefers-reduced-motion`.
-- Deliberately out of scope: custom keyframes, easing, script-driven motion
-  (typewriters, counters, GSAP) — those import as their final state with no
-  animation recorded.
-
-Layout is measured only after stylesheets, webfonts and images have loaded,
-with every entrance animation jumped to its final keyframe (otherwise staggered
-fade-ups produce faint, displaced layers). The deck's webfont CSS
-(`@import`/`@font-face`) travels with it as `fontCss`, so the editor and the
-export wrap text exactly like the source did; `letter-spacing` and
-`text-transform` are captured for the same reason.
-
-## PowerPoint import
-
-`open_slide_canvas` takes `.pptx` in the same `file` parameter as HTML; the
-server sniffs the bytes, so the model never has to say which it is.
-`src/pptx-import.ts` reads the package directly: slide size is letterboxed
-into 1920×1080; shapes, pictures and groups become layers; placeholders
-resolve geometry, fills and text styles through layout → master → theme
-(`clrMap`, scheme colours with tint/shade/alpha, `+mj-lt`/`+mn-lt` fonts,
-`txStyles` and `lstStyle` levels, bullets, caps, insets, line spacing);
-master and layout decoration is included unless the slide hides it.
-Middle/bottom anchored text is pinned to that side of its frame. Entrance
-effects in the timing tree map back to the editor's animations (fade, fade
-up/down/left/right, scale) with their delays and click steps, so a PPTX
-you open here downloads as HTML with the same builds. Not imported: charts,
-tables, SmartArt, custom geometry outlines (drawn as rectangles), video.
-
-## PowerPoint export
-
-`PPTX` in the top bar (next to `HTML`; or the `export_slides_pptx` tool) writes a `.pptx`
-with native shapes, generated directly as Office Open XML (`src/pptx.ts`, no
-pptxgenjs): text boxes keep font, size, weight, colour, alignment, line
-height and letter spacing; rectangles keep fill (solid or linear gradient),
-border and corner radius; images are embedded, inline SVG icons are
-rasterised. Entrance animations become PowerPoint animations (Fade, Float
-In, Fly In, Zoom) with the same delays and durations; build steps become
-clicks. Webfonts are referenced by name, not embedded.
-
-## Exported file
-
-The download is a self-contained presentation, not a scroll of slides: one
-slide at a time, scaled to the window (letterboxed 16:9), no dependencies.
-
-- `→` `↓` `Space` `PageDown` `Enter` next (reveals the next build step first),
-  `←` `↑` `PageUp` `Backspace` back, `Home`/`End`, `F` full screen
-- Click the right 80 % of the window for next, the left 20 % for back; swipe
-  on touch
-- `Esc` or `O` toggles an overview grid; click a slide to jump to it
-- The slide number lives in the URL hash (`deck.html#4`), so links and
-  reloads land on the right slide
-- Counter, progress bar and key hint only show while the pointer moves
-- Print / save as PDF: every slide on its own 1920×1080 page
-- The deck JSON is embedded, so the file re-imports into the canvas losslessly
-- **Input fields** are typed into right in the file. While a field has focus,
-  keys and clicks belong to it (`Esc` leaves it), so writing never changes the
-  slide. Text is remembered in the browser (`localStorage`, per file path and
-  export); **Save copy** or `⌘/Ctrl+S` downloads the file again with the text
-  written into the markup and the embedded deck JSON, so the copy can be sent
-  on or re-imported with the fields filled in.
-
-## Presenter mode
-
-**Present** in the top bar (or `⌘/Ctrl+Enter`) plays the deck over the whole
-app, starting on the current slide, without downloading anything. It asks the
-browser for full screen and, inside a host, for the host's full screen display
-mode; both are restored on exit.
-
-- Same controls as the exported file: `→` `↓` `Space` `PageDown` `Enter` next
-  (build steps first), `←` `↑` `PageUp` `Backspace` back, `Home`/`End`, click
-  right 80 % / left 20 %, swipe. `F` toggles full screen, `Esc` exits and
-  leaves the editor on the slide that was showing.
-- Controls and the progress bar only show while the pointer moves.
-- Slides are read-only while presenting, with one exception: **input fields**.
-  Click one and type; the text goes back into the deck (one undo step per
-  pause) and is saved like any other edit. Free editing of everything else
-  stays in the editor, one `Esc` away, so nothing moves by accident in front
-  of an audience.
-- Not included: speaker notes and a second-screen presenter view.
-
-## Editor
-
-- Light and dark chrome. Follows the host's theme (Langdock pushes it via the
-  host context), else the OS; the sun/moon button overrides it and the choice
-  is remembered per browser. Slides keep their own colours.
-- 1920×1080 slides, 8px snap (hold Alt to disable)
-- Navigation like Figma: drag empty canvas (or Space/middle-drag) to pan,
-  scroll to pan, ⌘/Ctrl+scroll or pinch to zoom around the cursor, Fit to reset
-- Multi-select: drag a marquee on empty slide space, Shift/⌘-click to add or
-  remove layers (canvas or layer list), ⌘A for all. Move, nudge, duplicate,
-  delete and reorder act on the whole selection.
-- Insert **text**, **image**, **frame**, or an **input field** (a box that is
-  typed into while presenting and in the downloaded HTML; placeholder, value
-  and type styles are set in the properties panel, and it exports to PowerPoint
-  as a text box with whatever was typed)
-- Drag to move, handles to resize, double-click text to edit
-- Slides: drag a thumbnail in the filmstrip to reorder, hover it for the
-  delete button; with a thumbnail focused `←`/`→` walk the slides,
-  `⌘/Ctrl+←`/`→` move the slide and `Delete` removes it. The slide properties
-  (nothing selected) have the same move and delete buttons. A deck always
-  keeps one slide; deleting is undone with `⌘Z`.
-- **Present** (`⌘/Ctrl+Enter`): see [Presenter mode](#presenter-mode)
-- Layers, undo (`⌘Z`), duplicate (`⌘D`), arrow-key nudge
-- Existing decks come in through chat (`open_slide_canvas` with the attached
-  file); there is deliberately no in-app file picker
-- Copy or download HTML. Deck JSON is embedded so a re-import round-trips.
-
-### Surfaces
-
-The app reads the host's MCP Apps display mode and lays itself out per surface
-(`data-mode` on `#app`, see `mcp-app.ts`):
-
-- **inline** (chat card): slides only — canvas, filmstrip, Play, Download. Plain
-  scroll is left to the chat (a stray wheel used to pan the slide out of view);
-  ⌘/Ctrl+scroll still zooms. The app reports a 600px height, the host's cap.
-- **pip** (side panel): panels start minimised (icon tools, no properties).
-  The top bar gets a panel toggle and a Full screen button
-  (`ui/request-display-mode`).
-- **fullscreen** / standalone: the full editor; below 900px the rail goes
-  icon-only, below 560px it hides.
-
-## Run locally
+1. Install dependencies:
 
 ```bash
-pnpm install   # or npm install
-pnpm build     # or npm run build
-pnpm start     # or npm start
+cd mcp/apps/html-canvas-editor
+pnpm install
 ```
 
-Open [http://localhost:8788](http://localhost:8788). If that port is taken: `PORT=3010 pnpm start`.
+2. Configure environment (optional):
 
-Dev mode (rebuilds the UI on change):
+```bash
+cp .env.example .env
+```
+
+3. Build the single-file MCP App bundle and start the server:
+
+```bash
+pnpm build
+pnpm start
+```
+
+Or run in development watch mode (rebuilds `dist/mcp-app.html` and restarts the server on changes):
 
 ```bash
 pnpm dev
 ```
 
-## Connect Langdock
-
-1. Deploy or run the server so `/mcp` is reachable.
-2. Add a custom MCP server in Langdock pointing at `https://<host>/mcp`.
-3. Ask the assistant to **show the HTML slide canvas**.
-4. Langdock should render the MCP App iframe after `show_editor`.
-
-If you set `MCP_AUTH_TOKEN`, send `Authorization: Bearer <token>`.
-
-## Azure
-
-Runs as the Container App `html-canvas-editor` in `rg-se-mcp-hosting` (environment `cae-se-mcp-hosting`), image from `crsemcphosting.azurecr.io`. To deploy a new version:
+4. Run the test suite:
 
 ```bash
-tag=$(git rev-parse --short HEAD)
-az acr build -r crsemcphosting -t html-canvas-editor:$tag --platform linux/amd64 .
-az containerapp update -n html-canvas-editor -g rg-se-mcp-hosting --image crsemcphosting.azurecr.io/html-canvas-editor:$tag
+pnpm test
 ```
 
-`PUBLIC_URL` is set to the app's `azurecontainerapps.io` address. There is no volume, so decks live only as long as the replica; a new revision starts empty.
+The server starts on `http://localhost:8788`:
+- **Standalone Editor**: `http://localhost:8788/canvas`
+- **MCP Endpoint**: `http://localhost:8788/mcp`
+- **Health Check**: `http://localhost:8788/health`
+
+---
+
+## Environment Variables
+
+| Variable | Required | Description |
+|---|---|---|
+| `PORT` | No | Port to listen on (default: `8788`) |
+| `PUBLIC_URL` | No | Public base URL injected into the app HTML for download links and live SSE streams when running behind a reverse proxy (defaults to `X-Forwarded-Proto` / `X-Forwarded-Host` or the request host) |
+| `MCP_AUTH_TOKEN` | No | Optional Bearer token; when set, `/mcp` requires `Authorization: Bearer <MCP_AUTH_TOKEN>` |
+| `DECK_DATA_DIR` | No | Directory for persisted deck JSON snapshots (default: `./data`; set to `none` or `off` for in-memory only) |
+
+---
+
+## Endpoints
+
+| Endpoint | Method | Description |
+|---|---|---|
+| `/mcp` | `GET`, `POST`, `DELETE` | Streamable HTTP MCP endpoint for Langdock |
+| `/health` | `GET` | Health check (`ok`) |
+| `/` or `/canvas` | `GET` | Standalone visual editor (`?deck=<id>` reloads a specific deck) |
+| `/api/decks` | `POST` | Create a deck from HTML, PPTX (`pptxBase64`), sample, or blank |
+| `/api/decks/:id` | `GET`, `PUT` | Read or save a deck by ID |
+| `/api/decks/:id/events` | `GET` | Server-Sent Events (SSE) stream for live bidirectional sync on `deckId` |
+| `/api/snapshots` | `POST` | Create a short-lived download snapshot from the editor |
+| `/download/:id` | `GET` | Download self-contained `.html` file |
+| `/download/:id.pptx` | `GET` | Download native `.pptx` PowerPoint file |
+
+---
+
+## MCP Tools & Resources
+
+### Tools
+
+| Tool | UI | Description |
+|---|---|---|
+| `open_slide_canvas` | Yes (`ui://html-canvas/editor.html`) | **Call first** to open, load, or create an HTML document, report, dashboard, or `.pptx` deck in the visual canvas. Accepts `file` (Langdock file attachment `.html` or `.pptx`), `html` (raw HTML markup), `deckId`, `title`, and `mode` (`"free"` default for unboxed pages, `"slide"` for 16:9 slides). |
+| `read_canvas` | No | Read the latest state, layer breakdown, and HTML of an already-open canvas (`deckId`), including all inline text and visual edits made by the user in the UI. Always call before `update_canvas`. |
+| `update_canvas` | No | Update an already-open canvas (`deckId`) live in place via SSE (`html`, `file`, `title`, or `mode`) without opening a duplicate widget card in chat. |
+| `export_slides_html` | No | Export `deckId` as a self-contained HTML file and return a `resource_link` (`file:///slides/<deckId>.html`) so Langdock attaches the downloadable `.html` file. |
+| `export_slides_pptx` | No | Export `deckId` as a native, editable `.pptx` PowerPoint file and return a `resource_link` (`file:///slides/<deckId>.pptx`). |
+| `save_deck` | App-only | Internal fallback save tool (`_meta.ui.visibility: ["app"]`) used by the canvas UI when direct HTTP `PUT` is unavailable. |
+
+### Resources
+
+- `ui://html-canvas/editor.html` — The single-file bundled interactive editor UI served to the MCP host.
+- `file:///slides/{deckId}.html` — Downloadable HTML file resource for Langdock file output.
+- `file:///slides/{deckId}.pptx` — Downloadable PowerPoint `.pptx` resource for Langdock file output.
+
+---
+
+## How It Works
+
+### Browser-Based Shadow DOM Flattening (`src/flatten.ts`)
+Arbitrary HTML documents and slide decks are flattened in the browser into editable visual layers (`text`, `html`, `image`, `container`, `arrow`, `input`) using computed layout inside an isolated Shadow DOM container:
+- CSS variables on `:root`/`html`/`body`, `@import`/`@font-face` webfonts, gradients, shadows, borders, and inline `<svg>` graphics are preserved.
+- HTML `<table>` elements are flattened into grouped cell layers (`grp-table-*`) with `hitsAt` prioritizing individual cell selection so users can click any cell to edit inline or add/remove rows and columns.
+- Multi-section reports and dashboards in `free` mode flow vertically without clipping, automatically fitting to the viewport width on initial load.
+- When an agent modifies HTML via `update_canvas`, `parseAgentHtml` in `server.ts` detects changes against the embedded `<script id="deck-data">` JSON so fresh agent markup is always re-flattened cleanly while preserving fonts, mode, and animations.
+
+### Native PowerPoint Import & Export (`src/pptx-import.ts`, `src/pptx.ts`)
+- **Import**: `.pptx` files passed to `open_slide_canvas` via `file`, selected via **Import**, or dropped onto the canvas are parsed directly from Office Open XML in both Node.js and the browser (resolving layout/master/theme placeholders, scheme colors, fonts, and entrance animations into editable canvas layers).
+- **Export**: `export_slides_pptx` (or the **Export ▾ → PowerPoint (.pptx)** button in the top bar) writes Office Open XML directly (`jszip` + `@resvg/resvg-js` for SVG rasterization)—converting text boxes, cards, images, and arrows/connectors into native PowerPoint shapes.
+
+### Responsive MCP App Surfaces (`src/mcp-app.ts`)
+Adapts automatically to the MCP host's display mode (`data-mode` on `#app`):
+- **`inline`** (chat card): Clean canvas view with zoom, mode toggle, and fullscreen expansion (`ui/request-display-mode`), plus contextual auto-opening **`Style`** side menu on element selection.
+- **`pip` / `fullscreen` / standalone**: Full interactive editor with the floating **`Style`** side menu, **`Layers`** drawer, **Present** mode (`⌘/Ctrl+Enter`), and **`Export ▾`** menu.
+
+---
+
+## Client Configuration (Langdock)
+
+1. Run or deploy the server so `/mcp` is reachable over HTTPS.
+2. In Langdock, add a custom MCP integration pointing at `https://<your-host>/mcp` (Streamable HTTP).
+3. Try prompts such as:
+   - *"Create a one-page executive KPI dashboard and open it in the canvas."*
+   - *"Open this attached HTML report in the canvas so I can edit the headings."*
+   - *"Read my changes on the canvas and add a connecting arrow between the first two cards."*
+   - *"Switch the canvas to Slide mode and export it as a PowerPoint file."*
+
+```json
+{
+  "mcpServers": {
+    "html-canvas-editor": {
+      "type": "streamable-http",
+      "url": "http://localhost:8788/mcp"
+    }
+  }
+}
+```
+
+---
+
+## Deployment
+
+This server uses Streamable HTTP (`/mcp`) and can be deployed to any Node.js or container hosting platform (Cloud Run, Fly.io, Railway, Render, AWS, Azure, etc.). Set `PORT` (default `8788`) and optionally `PUBLIC_URL` when running behind a reverse proxy, then point Langdock at `https://<your-host>/mcp`.
+
+### Docker
+
+```bash
+docker build -t html-canvas-editor .
+docker run -p 8788:8788 -e PUBLIC_URL="https://your-public-host.example.com" html-canvas-editor
+```
