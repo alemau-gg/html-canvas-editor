@@ -1009,7 +1009,8 @@ button.btn.play:disabled {
 }
 
 /* Top Essentials Card */
-.essentials-card {
+.essentials-card,
+.props-selected-card {
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -1024,14 +1025,14 @@ button.btn.play:disabled {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
+  gap: 4px;
   min-width: 0;
 }
 
 .essentials-title {
   display: flex;
   align-items: center;
-  gap: 7px;
+  gap: 6px;
   min-width: 0;
   flex: 1 1 0;
 }
@@ -1040,8 +1041,8 @@ button.btn.play:disabled {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 24px;
-  height: 24px;
+  width: 22px;
+  height: 22px;
   border-radius: 6px;
   background: var(--accent-soft);
   color: var(--accent);
@@ -1064,7 +1065,7 @@ button.btn.play:disabled {
 .quick-actions {
   display: inline-flex;
   align-items: center;
-  gap: 2px;
+  gap: 1px;
   flex-shrink: 0;
 }
 
@@ -1072,8 +1073,8 @@ button.btn.play:disabled {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 26px;
-  height: 26px;
+  width: 24px;
+  height: 24px;
   padding: 0;
   border: 1px solid transparent;
   border-radius: 6px;
@@ -1098,35 +1099,89 @@ button.btn.play:disabled {
   height: 14px;
 }
 
-/* Compact quick-bar for Text / Card essentials */
-.quick-bar {
+/* Structured quick-bar for Text / Card / Arrow / Table essentials */
+.quick-bar,
+.props-quick-bar {
   display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 4px;
-  padding-top: 6px;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 8px;
   border-top: 1px solid var(--line);
+  width: 100%;
+  min-width: 0;
+}
+
+.quick-row,
+.props-quick-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+}
+
+.quick-row-colors {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+  width: 100%;
+}
+
+.quick-row-colors.single {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.quick-row-image {
+  display: grid;
+  grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+  gap: 6px;
+  width: 100%;
+}
+
+.quick-row-image .btn.sm {
+  width: 100%;
+  height: 28px;
+  justify-content: center;
+  padding: 0 8px;
+  font-size: 11.5px;
+}
+
+.quick-row-grid-3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 4px;
+  width: 100%;
 }
 
 .quick-color-chip {
   position: relative;
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  height: 26px;
-  padding: 0 7px;
+  gap: 6px;
+  height: 28px;
+  padding: 0 8px;
   border: 1px solid var(--line-strong);
   border-radius: 6px;
   background: var(--panel);
   color: var(--text);
-  font-size: 11px;
+  font-size: 11.5px;
   font-weight: 500;
   cursor: pointer;
+  min-width: 0;
+  width: 100%;
+  flex: 1 1 0;
+  transition: background 120ms ease, border-color 120ms ease;
 }
 
 .quick-color-chip:hover {
   border-color: var(--line-hover);
   background: var(--panel-2);
+}
+
+.quick-color-chip span:not(.quick-color-dot) {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .quick-color-dot {
@@ -1158,9 +1213,12 @@ button.btn.play:disabled {
 }
 
 .quick-stepper {
-  display: inline-flex;
+  display: grid;
+  grid-template-columns: 30px minmax(0, 1fr) 30px;
   align-items: center;
-  height: 26px;
+  flex: 1 1 0;
+  min-width: 0;
+  height: 28px;
   border: 1px solid var(--line-strong);
   border-radius: 6px;
   background: var(--panel);
@@ -1168,14 +1226,19 @@ button.btn.play:disabled {
 }
 
 .quick-stepper button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
   height: 100%;
-  padding: 0 6px;
+  padding: 0;
   border: 0;
   background: transparent;
   color: var(--muted);
-  font-size: 11px;
+  font-size: 11.5px;
   font-weight: 600;
   cursor: pointer;
+  transition: background 120ms ease, color 120ms ease;
 }
 
 .quick-stepper button:hover {
@@ -1184,25 +1247,44 @@ button.btn.play:disabled {
 }
 
 .quick-stepper span {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 100%;
   padding: 0 4px;
-  font-size: 11px;
+  border-left: 1px solid var(--line);
+  border-right: 1px solid var(--line);
+  font-size: 11.5px;
+  font-weight: 500;
   font-variant-numeric: tabular-nums;
   color: var(--text);
+  text-align: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .quick-toggles {
   display: inline-flex;
   align-items: center;
-  gap: 2px;
-  margin-left: auto;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.quick-toggles-grid-3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 4px;
+  flex: 1 1 0;
+  min-width: 0;
 }
 
 .quick-toggle {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 26px;
-  height: 26px;
+  width: 28px;
+  height: 28px;
   padding: 0;
   border: 1px solid var(--line-strong);
   border-radius: 6px;
@@ -1210,11 +1292,30 @@ button.btn.play:disabled {
   color: var(--muted);
   font-size: 12px;
   cursor: pointer;
+  flex-shrink: 0;
+  transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
 }
 
-.quick-toggle:hover {
+.quick-toggle.quick-pill-btn {
+  width: 100%;
+  padding: 0 8px;
+  font-size: 11.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.quick-toggle:hover:not(:disabled) {
   background: var(--panel-2);
   color: var(--text);
+  border-color: var(--line-hover);
+}
+
+.quick-toggle:disabled {
+  opacity: 0.45;
+  cursor: default;
+  pointer-events: none;
 }
 
 .quick-toggle[data-active="true"] {

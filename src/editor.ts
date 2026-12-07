@@ -2939,7 +2939,7 @@ export class SlideEditor {
             : "Page canvas";
 
       props.innerHTML = `
-        <div class="essentials-card">
+        <div class="essentials-card props-selected-card">
           <div class="essentials-head">
             <div class="essentials-title">
               <span class="essentials-icon">${SECTION_ICONS.page}</span>
@@ -3166,11 +3166,11 @@ export class SlideEditor {
       const activeCell = activeTableInfo && isTextual(selected) ? selected : null;
 
       props.innerHTML = `
-        <div class="essentials-card">
+        <div class="essentials-card props-selected-card">
           <div class="essentials-head">
             <div class="essentials-title">
               <span class="essentials-icon">${SECTION_ICONS.layers}</span>
-              <strong>${group.length} items selected</strong>
+              <strong>${group.length} items</strong>
             </div>
             <div class="quick-actions">
               <button class="quick-icon-btn" id="group-forward" type="button" title="Bring forward" aria-label="Bring forward">
@@ -3190,25 +3190,34 @@ export class SlideEditor {
               </button>
             </div>
           </div>
-          <div class="quick-bar">
+          <div class="quick-bar props-quick-bar">
+            <div class="quick-row props-quick-row quick-row-colors ${anyTextual ? "" : "single"}">
+              ${
+                anyTextual
+                  ? `<label class="quick-color-chip" title="Text color">
+                      <span class="quick-color-dot" style="background:${textHex}"></span>
+                      <span>Text</span>
+                      <input id="group-quick-color" type="color" value="${textHex}" />
+                    </label>`
+                  : ""
+              }
+              <label class="quick-color-chip" title="Fill color">
+                <span class="quick-color-dot ${bgNone ? "none" : ""}" ${bgNone ? "" : `style="background:${bgHex}"`}></span>
+                <span>Fill</span>
+                <input id="group-quick-bg" type="color" value="${bgHex}" />
+              </label>
+            </div>
             ${
               anyTextual
-                ? `<label class="quick-color-chip" title="Text color">
-                    <span class="quick-color-dot" style="background:${textHex}"></span>
-                    <span>Text</span>
-                    <input id="group-quick-color" type="color" value="${textHex}" />
-                  </label>
-                  <div class="quick-stepper" title="Scale text size">
-                    <button id="group-size-down" type="button" aria-label="Smaller text">A−</button>
-                    <button id="group-size-up" type="button" aria-label="Larger text">A+</button>
+                ? `<div class="quick-row props-quick-row quick-row-type">
+                    <div class="quick-stepper" title="Scale text size">
+                      <button id="group-size-down" type="button" aria-label="Smaller text">A−</button>
+                      <span>Size</span>
+                      <button id="group-size-up" type="button" aria-label="Larger text">A+</button>
+                    </div>
                   </div>`
                 : ""
             }
-            <label class="quick-color-chip" title="Fill color">
-              <span class="quick-color-dot ${bgNone ? "none" : ""}" ${bgNone ? "" : `style="background:${bgHex}"`}></span>
-              <span>Fill</span>
-              <input id="group-quick-bg" type="color" value="${bgHex}" />
-            </label>
           </div>
         </div>
 
@@ -3217,7 +3226,7 @@ export class SlideEditor {
         ${
           activeCell
             ? `
-        <div class="essentials-card">
+        <div class="essentials-card props-selected-card">
           <div class="essentials-head">
             <div class="essentials-title">
               <span class="essentials-icon">${SECTION_ICONS.text}</span>
@@ -3228,22 +3237,26 @@ export class SlideEditor {
             <label>Cell text</label>
             <textarea id="prop-text" rows="2">${escape(activeCell.text ?? "")}</textarea>
           </div>
-          <div class="quick-bar">
-            <label class="quick-color-chip" title="Cell text color">
-              <span class="quick-color-dot" style="background:${cssColorToHex(activeCell.color ?? "#111827")}"></span>
-              <span>Cell text</span>
-              <input id="cell-text-color" type="color" value="${cssColorToHex(activeCell.color ?? "#111827")}" />
-            </label>
-            <label class="quick-color-chip" title="Cell background">
-              <span class="quick-color-dot ${isTransparent(activeCell.background) ? "none" : ""}" ${isTransparent(activeCell.background) ? "" : `style="background:${cssColorToHex(activeCell.background ?? "#ffffff")}"`}></span>
-              <span>Cell fill</span>
-              <input id="cell-bg-color" type="color" value="${isTransparent(activeCell.background) ? "#ffffff" : cssColorToHex(activeCell.background ?? "#ffffff")}" />
-            </label>
-            <div class="quick-toggles">
+          <div class="quick-bar props-quick-bar">
+            <div class="quick-row props-quick-row quick-row-colors">
+              <label class="quick-color-chip" title="Cell text color">
+                <span class="quick-color-dot" style="background:${cssColorToHex(activeCell.color ?? "#111827")}"></span>
+                <span>Cell text</span>
+                <input id="cell-text-color" type="color" value="${cssColorToHex(activeCell.color ?? "#111827")}" />
+              </label>
+              <label class="quick-color-chip" title="Cell background">
+                <span class="quick-color-dot ${isTransparent(activeCell.background) ? "none" : ""}" ${isTransparent(activeCell.background) ? "" : `style="background:${cssColorToHex(activeCell.background ?? "#ffffff")}"`}></span>
+                <span>Cell fill</span>
+                <input id="cell-bg-color" type="color" value="${isTransparent(activeCell.background) ? "#ffffff" : cssColorToHex(activeCell.background ?? "#ffffff")}" />
+              </label>
+            </div>
+            <div class="quick-row props-quick-row quick-row-type">
               <button class="quick-toggle" id="cell-bold" type="button" data-active="${(activeCell.fontWeight ?? 400) >= 600}" title="Bold"><strong>B</strong></button>
-              <button class="quick-toggle" id="cell-align-left" type="button" data-active="${(activeCell.textAlign ?? "left") === "left"}" title="Align left" style="width:auto;padding:0 6px;font-size:11px">Left</button>
-              <button class="quick-toggle" id="cell-align-center" type="button" data-active="${activeCell.textAlign === "center"}" title="Align center" style="width:auto;padding:0 6px;font-size:11px">Center</button>
-              <button class="quick-toggle" id="cell-align-right" type="button" data-active="${activeCell.textAlign === "right"}" title="Align right" style="width:auto;padding:0 6px;font-size:11px">Right</button>
+              <div class="quick-toggles-grid-3">
+                <button class="quick-toggle quick-pill-btn" id="cell-align-left" type="button" data-active="${(activeCell.textAlign ?? "left") === "left"}" title="Align left">Left</button>
+                <button class="quick-toggle quick-pill-btn" id="cell-align-center" type="button" data-active="${activeCell.textAlign === "center"}" title="Align center">Center</button>
+                <button class="quick-toggle quick-pill-btn" id="cell-align-right" type="button" data-active="${activeCell.textAlign === "right"}" title="Align right">Right</button>
+              </div>
             </div>
           </div>
         </div>
@@ -3455,7 +3468,7 @@ export class SlideEditor {
     const textual = Boolean(isTextual(selected));
 
     props.innerHTML = `
-      <div class="essentials-card">
+      <div class="essentials-card props-selected-card">
         <div class="essentials-head">
           <div class="essentials-title">
             <span class="essentials-icon">${typeIcon}</span>
@@ -3480,67 +3493,75 @@ export class SlideEditor {
           </div>
         </div>
 
-        <div class="quick-bar">
+        <div class="quick-bar props-quick-bar">
           ${
             selected.type === "arrow"
               ? `
-            <label class="quick-color-chip" title="Arrow color">
-              <span class="quick-color-dot" style="background:${cssColorToHex(selected.strokeColor ?? "#4469fc")}"></span>
-              <span>Line</span>
-              <input id="quick-arrow-color" type="color" value="${cssColorToHex(selected.strokeColor ?? "#4469fc")}" />
-            </label>
-            <div class="quick-toggles">
-              <button class="quick-toggle" type="button" data-quick-arrow-style="straight" data-active="${(selected.arrowStyle ?? "straight") === "straight"}" title="Straight arrow" style="width:auto;padding:0 7px;font-size:11px">Straight</button>
-              <button class="quick-toggle" type="button" data-quick-arrow-style="curved" data-active="${selected.arrowStyle === "curved"}" title="Curved arrow" style="width:auto;padding:0 7px;font-size:11px">Curved</button>
-              <button class="quick-toggle" type="button" data-quick-arrow-style="elbow" data-active="${selected.arrowStyle === "elbow"}" title="Corner connector" style="width:auto;padding:0 7px;font-size:11px">Corner</button>
+            <div class="quick-row props-quick-row">
+              <label class="quick-color-chip" title="Arrow color">
+                <span class="quick-color-dot" style="background:${cssColorToHex(selected.strokeColor ?? "#4469fc")}"></span>
+                <span>Line</span>
+                <input id="quick-arrow-color" type="color" value="${cssColorToHex(selected.strokeColor ?? "#4469fc")}" />
+              </label>
+              <div class="quick-toggles">
+                <button class="quick-toggle" type="button" data-quick-arrow-heads="end" data-active="${(selected.arrowHeads ?? "end") === "end"}" title="One-way arrow">→</button>
+                <button class="quick-toggle" type="button" data-quick-arrow-heads="both" data-active="${selected.arrowHeads === "both"}" title="Two-way arrow">↔</button>
+                <button class="quick-toggle" type="button" data-quick-arrow-heads="none" data-active="${selected.arrowHeads === "none"}" title="Line only">—</button>
+              </div>
             </div>
-            <div class="quick-toggles">
-              <button class="quick-toggle" type="button" data-quick-arrow-heads="end" data-active="${(selected.arrowHeads ?? "end") === "end"}" title="One-way arrow" style="width:auto;padding:0 7px;font-size:11px">→</button>
-              <button class="quick-toggle" type="button" data-quick-arrow-heads="both" data-active="${selected.arrowHeads === "both"}" title="Two-way arrow" style="width:auto;padding:0 7px;font-size:11px">↔</button>
+            <div class="quick-row props-quick-row quick-row-grid-3">
+              <button class="quick-toggle quick-pill-btn" type="button" data-quick-arrow-style="straight" data-active="${(selected.arrowStyle ?? "straight") === "straight"}" title="Straight arrow">Straight</button>
+              <button class="quick-toggle quick-pill-btn" type="button" data-quick-arrow-style="curved" data-active="${selected.arrowStyle === "curved"}" title="Curved arrow">Curved</button>
+              <button class="quick-toggle quick-pill-btn" type="button" data-quick-arrow-style="elbow" data-active="${selected.arrowStyle === "elbow"}" title="Corner connector">Corner</button>
             </div>
           `
               : textual
                 ? `
-            <label class="quick-color-chip" title="Text color">
-              <span class="quick-color-dot" style="background:${textHex}"></span>
-              <span>Text</span>
-              <input id="quick-text-color" type="color" value="${textHex}" />
-            </label>
-            <label class="quick-color-chip" title="Fill color">
-              <span class="quick-color-dot ${bgNone ? "none" : ""}" ${bgNone ? "" : `style="background:${bgHex}"`}></span>
-              <span>Fill</span>
-              <input id="quick-bg-color" type="color" value="${bgHex}" />
-            </label>
-            <div class="quick-stepper" title="Text size">
-              <button id="quick-size-down" type="button" aria-label="Smaller text">A−</button>
-              <span id="quick-size-val">${currentSize}</span>
-              <button id="quick-size-up" type="button" aria-label="Larger text">A+</button>
+            <div class="quick-row props-quick-row quick-row-colors">
+              <label class="quick-color-chip" title="Text color">
+                <span class="quick-color-dot" style="background:${textHex}"></span>
+                <span>Text</span>
+                <input id="quick-text-color" type="color" value="${textHex}" />
+              </label>
+              <label class="quick-color-chip" title="Fill color">
+                <span class="quick-color-dot ${bgNone ? "none" : ""}" ${bgNone ? "" : `style="background:${bgHex}"`}></span>
+                <span>Fill</span>
+                <input id="quick-bg-color" type="color" value="${bgHex}" />
+              </label>
             </div>
-            <div class="quick-toggles">
-              <button class="quick-toggle" id="quick-bold" type="button" data-active="${isBold}" title="Bold"><strong>B</strong></button>
-              <button class="quick-toggle" id="quick-italic" type="button" data-active="${isItalic}" title="Italic"><em>I</em></button>
+            <div class="quick-row props-quick-row quick-row-type">
+              <div class="quick-stepper" title="Text size">
+                <button id="quick-size-down" type="button" aria-label="Smaller text">A−</button>
+                <span id="quick-size-val">${currentSize}</span>
+                <button id="quick-size-up" type="button" aria-label="Larger text">A+</button>
+              </div>
+              <div class="quick-toggles">
+                <button class="quick-toggle" id="quick-bold" type="button" data-active="${isBold}" title="Bold"><strong>B</strong></button>
+                <button class="quick-toggle" id="quick-italic" type="button" data-active="${isItalic}" title="Italic"><em>I</em></button>
+                <button class="quick-toggle" id="quick-underline" type="button" data-active="${isUnderlined}" title="Underline"><u>U</u></button>
+              </div>
             </div>
           `
               : selected.type === "image"
                 ? `
-            <button class="btn sm" id="prop-file-quick" type="button" style="flex:1">Change picture…</button>
-            <label class="quick-color-chip" title="Backdrop color">
-              <span class="quick-color-dot ${bgNone ? "none" : ""}" ${bgNone ? "" : `style="background:${bgHex}"`}></span>
-              <span>Fill</span>
-              <input id="quick-bg-color" type="color" value="${bgHex}" />
-            </label>
+            <div class="quick-row props-quick-row quick-row-image">
+              <button class="btn sm" id="prop-file-quick" type="button">Change picture…</button>
+              <label class="quick-color-chip" title="Backdrop color">
+                <span class="quick-color-dot ${bgNone ? "none" : ""}" ${bgNone ? "" : `style="background:${bgHex}"`}></span>
+                <span>Fill</span>
+                <input id="quick-bg-color" type="color" value="${bgHex}" />
+              </label>
+            </div>
           `
                 : `
-            <label class="quick-color-chip" title="Fill color">
-              <span class="quick-color-dot ${bgNone ? "none" : ""}" ${bgNone ? "" : `style="background:${bgHex}"`}></span>
-              <span>Fill</span>
-              <input id="quick-bg-color" type="color" value="${bgHex}" />
-            </label>
-            ${
-              !bgNone
-                ? `<button class="quick-toggle" id="quick-bg-clear" type="button" title="Remove fill" style="width:auto;padding:0 7px;font-size:11px">No fill</button>`
-                : ""
-            }
+            <div class="quick-row props-quick-row quick-row-colors">
+              <label class="quick-color-chip" title="Fill color">
+                <span class="quick-color-dot ${bgNone ? "none" : ""}" ${bgNone ? "" : `style="background:${bgHex}"`}></span>
+                <span>Fill</span>
+                <input id="quick-bg-color" type="color" value="${bgHex}" />
+              </label>
+              <button class="quick-toggle quick-pill-btn" id="quick-bg-clear" type="button" title="Remove fill" ${bgNone ? "disabled" : ""}>No fill</button>
+            </div>
           `
           }
         </div>
@@ -3632,7 +3653,7 @@ export class SlideEditor {
                 <div class="field"><label>Hint text</label><input id="prop-placeholder" value="${escape(selected.placeholder ?? "")}" placeholder="Shown when empty…" /></div>`
                     : ""
                 }
-                <div class="field"><label>${selected.type === "input" ? "Text value" : "Text"}</label><textarea id="prop-text">${escape(selected.text ?? "")}</textarea></div>
+                ${selected.type !== "arrow" ? `<div class="field"><label>${selected.type === "input" ? "Text value" : "Text"}</label><textarea id="prop-text">${escape(selected.text ?? "")}</textarea></div>` : ""}
                 <div class="field">
                   <label>Font</label>
                   <select id="prop-font">
@@ -3929,6 +3950,12 @@ export class SlideEditor {
     });
     props.querySelector("#quick-italic")?.addEventListener("click", () => {
       this.mutateSelected({ fontStyle: isItalic ? "normal" : "italic" }, isItalic ? "Upright text" : "Italic text");
+    });
+    props.querySelector("#quick-underline")?.addEventListener("click", () => {
+      const next = new Set(currentDecorations);
+      if (next.has("underline")) next.delete("underline");
+      else next.add("underline");
+      this.mutateSelected({ textDecoration: [...next].join(" ") || "none" }, "Underline");
     });
     props.querySelector("#prop-file-quick")?.addEventListener("click", () => {
       this.pendingImageId = selected.id;
@@ -4337,6 +4364,7 @@ export class SlideEditor {
       "prop-h": String(Math.round(selected.height)),
       "prop-name": selected.name,
       "prop-text": selected.text,
+      "prop-arrow-label": selected.text,
       "prop-size": selected.fontSize != null ? String(Math.round(selected.fontSize)) : undefined,
       "prop-size-range": selected.fontSize != null ? String(Math.round(selected.fontSize)) : undefined,
       "prop-radius": selected.borderRadius != null ? String(Math.round(selected.borderRadius)) : undefined,
@@ -4346,6 +4374,11 @@ export class SlideEditor {
       const field = this.root.querySelector<HTMLInputElement | HTMLTextAreaElement>(`#${id}`);
       if (!field || field === document.activeElement || value == null) continue;
       if (field.value !== value) field.value = value;
+    }
+    if (selected.fontSize != null) {
+      const quickVal = this.root.querySelector<HTMLElement>("#quick-size-val");
+      const sizeStr = String(Math.round(selected.fontSize));
+      if (quickVal && quickVal.textContent !== sizeStr) quickVal.textContent = sizeStr;
     }
   }
 
