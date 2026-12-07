@@ -1,11 +1,13 @@
 import { parseBorder, resolveComponentBorder } from "./color.ts";
-import type { Deck, Slide, SlideComponent, TextAlign } from "./types.ts";
+import type { ArrowDash, ArrowHeads, ArrowStyle, Deck, Slide, SlideComponent, TextAlign } from "./types.ts";
 import {
   SLIDE_HEIGHT,
   SLIDE_WIDTH,
   emptyDeck,
   emptySlide,
+  renderArrowSvgMarkup,
   slideSize,
+  syncArrowBounds,
   uid,
 } from "./types.ts";
 
@@ -97,9 +99,8 @@ function cssSize(component: SlideComponent): string {
     component.margin != null ? `margin:${component.margin}px` : "",
     component.boxShadow ? `box-shadow:${component.boxShadow}` : "",
     `box-sizing:border-box`,
-    // Text spills rather than disappears when a viewer's font metrics differ
-    // by a hair from where the layer was measured; the editor does the same.
-    component.type === "text" ? `overflow:visible` : `overflow:hidden`,
+    // Text and arrows spill rather than disappear when metrics or arrowheads extend slightly.
+    component.type === "text" || component.type === "arrow" ? `overflow:visible` : `overflow:hidden`,
   ]
     .filter(Boolean)
     .join(";");
@@ -109,31 +110,54 @@ function renderComponent(component: SlideComponent): string {
   // Every style value is attribute-escaped: computed font stacks carry double
   // quotes ("STK Bureau Sans"), which would otherwise end the attribute early
   // and drop the font and everything declared after it.
-  const groupAttr = component.groupId ? ` data-group="${escapeHtml(component.groupId)}"` : "";
-  const common = `data-component="${component.type}" data-id="${component.id}" data-name="${escapeHtml(component.name)}"${groupAttr} style="${escapeHtml(cssSize(component))}"`;
+  const normalized = component.type === "arrow" ? syncArrowBounds(component) : component;
+  const groupAttr = normalized.groupId ? ` data-group="${escapeHtml(normalized.groupId)}"` : "";
+  const common = `data-component="${normalized.type}" data-id="${normalized.id}" data-name="${escapeHtml(normalized.name)}"${groupAttr} style="${escapeHtml(cssSize(normalized))}"`;
 
-  if (component.type === "text") {
-    const innerMarkup = canExportInlineHtml(component)
-      ? sanitizeExportInlineHtml(component.html!)
-      : escapeHtml(component.text ?? "");
-    return `<div ${common}><div style="${escapeHtml(textCss(component))}">${innerMarkup}</div></div>`;
+  if (normalized.type === "text") {
+    const innerMarkup = canExportInlineHtml(normalized)
+      ? sanitizeExportInlineHtml(normalized.html!)
+      : escapeHtml(normalized.text ?? "");
+    return `<div ${common}><div style="${escapeHtml(textCss(normalized))}">${innerMarkup}</div></div>`;
   }
 
-  if (component.type === "input") {
+  if (normalized.type === "arrow") {
+    const { svg, labelHtml } = renderArrowSvgMarkup(normalized);
+    const arrowAttrs = [
+      `data-component-type="arrow"`,
+      `data-x1="${normalized.x1}"`,
+      `data-y1="${normalized.y1}"`,
+      `data-x2="${normalized.x2}"`,
+      `data-y2="${normalized.y2}"`,
+      `data-arrow-style="${normalized.arrowStyle ?? "curved"}"`,
+      `data-arrow-heads="${normalized.arrowHeads ?? "end"}"`,
+      `data-arrow-dash="${normalized.arrowDash ?? "solid"}"`,
+      `data-arrow-curve="${normalized.arrowCurve ?? -28}"`,
+      `data-stroke-color="${escapeHtml(normalized.strokeColor || normalized.color || "#2563eb")}"`,
+      `data-stroke-width="${normalized.strokeWidth ?? 3}"`,
+      normalized.text ? `data-label="${escapeHtml(normalized.text)}"` : "",
+      normalized.fontSize ? `data-font-size="${normalized.fontSize}"` : "",
+    ]
+      .filter(Boolean)
+      .join(" ");
+    return `<div ${common} ${arrowAttrs}>${svg}${labelHtml}</div>`;
+  }
+
+  if (normalized.type === "input") {
     // A real textarea, so the exported file can be typed into. The value is
     // its content; the newline after the tag is dropped by the HTML parser
     // and keeps a value that itself starts with a line break intact.
-    return `<div ${common}><textarea data-field aria-label="${escapeHtml(component.name)}" placeholder="${escapeHtml(component.placeholder ?? "")}" spellcheck="false" style="${escapeHtml(textCss(component))}">\n${escapeHtml(component.text ?? "")}</textarea></div>`;
+    return `<div ${common}><textarea data-field aria-label="${escapeHtml(normalized.name)}" placeholder="${escapeHtml(normalized.placeholder ?? "")}" spellcheck="false" style="${escapeHtml(textCss(normalized))}">\n${escapeHtml(normalized.text ?? "")}</textarea></div>`;
   }
 
-  if (component.type === "image") {
-    const src = escapeHtml(component.src ?? "");
-    const fit = component.objectFit ?? "cover";
-    return `<div ${common}><img src="${src}" alt="${escapeHtml(component.name)}" style="width:100%;height:100%;object-fit:${fit};display:block" /></div>`;
+  if (normalized.type === "image") {
+    const src = escapeHtml(normalized.src ?? "");
+    const fit = normalized.objectFit ?? "cover";
+    return `<div ${common}><img src="${src}" alt="${escapeHtml(normalized.name)}" style="width:100%;height:100%;object-fit:${fit};display:block" /></div>`;
   }
 
-  if (component.type === "html") {
-    return `<div ${common}>${component.html ?? ""}</div>`;
+  if (normalized.type === "html") {
+    return `<div ${common}>${normalized.html ?? ""}</div>`;
   }
 
   return `<div ${common}></div>`;
@@ -209,6 +233,7 @@ const PRESENTATION_CSS = `
     .slide textarea[data-field] { display: block; width: 100%; height: 100%; box-sizing: border-box; margin: 0; padding: 0; border: 0; outline: 0; background: transparent; resize: none; overflow: auto; }
     .slide textarea[data-field]::placeholder { color: inherit; opacity: .45; }
     .slide [data-component="input"]:focus-within { outline: 3px solid #4469fc; outline-offset: 2px; }
+    .slide .arrow-label { position: absolute; transform: translate(-50%, -50%); padding: 2px 8px; border-radius: 999px; background: #ffffff; border: 1.5px solid currentColor; white-space: nowrap; line-height: 1.3; box-shadow: 0 2px 6px rgba(15,23,42,.12); }
     .save { position: fixed; right: 16px; top: 12px; padding: 6px 10px; border: 0; border-radius: 8px; background: rgba(11,18,32,.82); color: #fff; font: inherit; font-size: 12px; cursor: pointer; opacity: 0; pointer-events: none; transition: opacity .4s; }
     body.hud .save, body.dirty .save { opacity: 1; pointer-events: auto; }
     body.dirty .save::after { content: " •"; color: #8fa5ff; }
@@ -372,7 +397,7 @@ function px(value: string, fallback: number): number {
 }
 
 function parseExportedDeck(html: string): Deck | null {
-  if (!html.includes("data-component=")) return null;
+  if (!html.includes("data-component=") && !html.includes("data-component-type=")) return null;
   const blocks = [
     ...html.matchAll(
       /<section\b([^>]*)>([\s\S]*?)<\/section>/gi,
@@ -395,10 +420,10 @@ function parseExportedDeck(html: string): Deck | null {
       components: [],
     };
     for (const match of body.matchAll(
-      /<div\b([^>]*data-component="([^"]+)"[^>]*)>([\s\S]*?)<\/div>(?=\s*(?:<div\b[^>]*data-component=|$))/gi,
+      /<div\b([^>]*data-component(?:-type)?="([^"]+)"[^>]*)>([\s\S]*?)<\/div>(?=\s*(?:<div\b[^>]*data-component(?:-type)?=|$))/gi,
     )) {
       const tag = match[1] ?? "";
-      const type = match[2] as SlideComponent["type"];
+      const type = (attr(tag, "data-component") || attr(tag, "data-component-type") || match[2]) as SlideComponent["type"];
       const inner = match[3] ?? "";
       const boxStyle = unescapeHtml(attr(tag, "style"));
       const borderStr = styleValue(boxStyle, "border") || undefined;
@@ -423,6 +448,24 @@ function parseExportedDeck(html: string): Deck | null {
         boxShadow: styleValue(boxStyle, "box-shadow") || undefined,
         groupId: unescapeHtml(attr(tag, "data-group")) || undefined,
       };
+      if (type === "arrow") {
+        component.x1 = px(attr(tag, "data-x1"), component.x + 24);
+        component.y1 = px(attr(tag, "data-y1"), component.y + Math.round(component.height / 2));
+        component.x2 = px(attr(tag, "data-x2"), component.x + component.width - 24);
+        component.y2 = px(attr(tag, "data-y2"), component.y + Math.round(component.height / 2));
+        component.arrowStyle = (attr(tag, "data-arrow-style") as ArrowStyle) || "curved";
+        component.arrowHeads = (attr(tag, "data-arrow-heads") as ArrowHeads) || "end";
+        component.arrowDash = (attr(tag, "data-arrow-dash") as ArrowDash) || "solid";
+        component.arrowCurve = attr(tag, "data-arrow-curve") ? Number(attr(tag, "data-arrow-curve")) : -28;
+        component.strokeColor = unescapeHtml(attr(tag, "data-stroke-color")) || "#2563eb";
+        component.color = component.strokeColor;
+        component.strokeWidth = attr(tag, "data-stroke-width") ? Number(attr(tag, "data-stroke-width")) : 3;
+        const labelAttr = unescapeHtml(attr(tag, "data-label"));
+        if (labelAttr) component.text = labelAttr;
+        if (attr(tag, "data-font-size")) component.fontSize = Number(attr(tag, "data-font-size"));
+        slide.components.push(syncArrowBounds(component));
+        continue;
+      }
       if (type === "text") {
         const textStyle = unescapeHtml(inner.match(/style="([^"]*)"/)?.[1] ?? "");
         const innerContent = inner

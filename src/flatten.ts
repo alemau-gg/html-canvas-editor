@@ -1,11 +1,12 @@
 import { colorAlpha, cssColorValue, isTransparent, parseBorder } from "./color.ts";
-import type { AnimationEffect, BorderStyle, Deck, LayerAnimation, Slide, SlideComponent } from "./types.ts";
+import type { AnimationEffect, ArrowDash, ArrowHeads, ArrowStyle, BorderStyle, Deck, LayerAnimation, Slide, SlideComponent } from "./types.ts";
 import {
   SLIDE_HEIGHT,
   SLIDE_WIDTH,
   clampComponent,
   emptyDeck,
   emptySlide,
+  syncArrowBounds,
   uid,
 } from "./types.ts";
 
@@ -625,6 +626,35 @@ function flattenSlideEl(root: Element, index: number, isSlideDeck = true): Slide
     const box = mapRect(rect, rootRect, scaleX, scaleY);
     animation = detectAnimation(el, root, steps);
     const tagUpper = el.tagName.toUpperCase();
+
+    if (el.getAttribute("data-component") === "arrow" || el.getAttribute("data-component-type") === "arrow") {
+      const x1 = Number(el.getAttribute("data-x1"));
+      const y1 = Number(el.getAttribute("data-y1"));
+      const x2 = Number(el.getAttribute("data-x2"));
+      const y2 = Number(el.getAttribute("data-y2"));
+      const labelText = el.getAttribute("data-label") ?? el.querySelector(".arrow-label")?.textContent?.trim() ?? "";
+      const arrowComp: SlideComponent = {
+        id: el.getAttribute("data-id") || uid("arrow"),
+        type: "arrow",
+        name: labelText || "Arrow",
+        ...box,
+        opacity: round(opacity),
+        x1: Number.isFinite(x1) ? x1 * scaleX : box.x + 16,
+        y1: Number.isFinite(y1) ? y1 * scaleY : box.y + box.height / 2,
+        x2: Number.isFinite(x2) ? x2 * scaleX : box.x + box.width - 16,
+        y2: Number.isFinite(y2) ? y2 * scaleY : box.y + box.height / 2,
+        arrowStyle: (el.getAttribute("data-arrow-style") as ArrowStyle) || "straight",
+        arrowHeads: (el.getAttribute("data-arrow-heads") as ArrowHeads) || "end",
+        arrowDash: (el.getAttribute("data-arrow-dash") as ArrowDash) || "solid",
+        arrowCurve: Number(el.getAttribute("data-arrow-curve")) || 0,
+        strokeColor: el.getAttribute("data-stroke-color") || "#2563eb",
+        strokeWidth: Number(el.getAttribute("data-stroke-width")) || 3,
+        text: labelText,
+        groupId: el.getAttribute("data-group") || undefined,
+      };
+      add(syncArrowBounds(arrowComp));
+      return;
+    }
 
     if (tagUpper === "IMG" && (el as HTMLImageElement).src) {
       const imgEl = el as HTMLImageElement;
@@ -1284,11 +1314,25 @@ export function collectFontCss(doc: Document): string {
  * (body styles, vw/vh against 1920×1080). Returns null when the host sandbox
  * makes the frame's document inaccessible.
  */
+function detectInitialLayoutWidth(html: string): number {
+  const explicitW = html.match(/(?:body|html|\.slide|\.page)[^{]*\{[^}]*?\bwidth\s*:\s*(\d{3,4})px/i)
+    ?? html.match(/<(?:body|main|div)[^>]*style=["'][^"']*\bwidth\s*:\s*(\d{3,4})px/i);
+  if (explicitW?.[1]) {
+    const parsedW = Number(explicitW[1]);
+    if (parsedW >= 640 && parsedW <= 2560) return parsedW;
+  }
+  if (/class=["'][^"']*\bslide\b|data-slide\b/i.test(html)) {
+    return SLIDE_WIDTH;
+  }
+  return 1280;
+}
+
 async function flattenViaIframe(html: string): Promise<Deck | null> {
+  const initialWidth = detectInitialLayoutWidth(html);
   const iframe = document.createElement("iframe");
   iframe.setAttribute("sandbox", "allow-same-origin");
   iframe.style.cssText =
-    "position:fixed;left:-10000px;top:0;width:1920px;height:1080px;border:0;opacity:0;pointer-events:none";
+    `position:fixed;left:-10000px;top:0;width:${initialWidth}px;height:1080px;border:0;opacity:0;pointer-events:none`;
   document.body.append(iframe);
   try {
     await new Promise<void>((resolve) => {
@@ -1310,6 +1354,10 @@ async function flattenViaIframe(html: string): Promise<Deck | null> {
     imported.body.classList.add(...PAGE_STATE_CLASSES);
     await waitForAssets(imported, imported);
     const explicitSlides = hasExplicitSlides(imported.body);
+    if (explicitSlides && initialWidth !== SLIDE_WIDTH) {
+      iframe.style.width = `${SLIDE_WIDTH}px`;
+      await settle();
+    }
     const roots = explicitSlides ? collectSlideRoots(imported.body) : [imported.body];
     const deck = emptyDeck(imported.title || "Imported deck");
     deck.source = "user";
@@ -1332,11 +1380,12 @@ async function flattenViaIframe(html: string): Promise<Deck | null> {
  * every `var(--…)` a deck defines there would silently fall back (white slide,
  * black text, no accents).
  */
-function rewriteCss(css: string): string {
+function rewriteCss(css: string, layoutWidth = SLIDE_WIDTH): string {
+  const vwUnit = layoutWidth / 100;
   return css
     .replace(/:root\b/g, ".__body")
     .replace(/(^|[\s,}>~+])(html|body)(?=[\s,{.:#[>~+])/g, "$1.__body")
-    .replace(/(\d*\.?\d+)vw\b/g, (_, n: string) => `${(Number(n) * 19.2).toFixed(2)}px`)
+    .replace(/(\d*\.?\d+)vw\b/g, (_, n: string) => `${(Number(n) * vwUnit).toFixed(2)}px`)
     .replace(/(\d*\.?\d+)vh\b/g, (_, n: string) => `${(Number(n) * 10.8).toFixed(2)}px`);
 }
 
@@ -1353,10 +1402,11 @@ function rewriteRem(css: string, rootPx: number): string {
 async function flattenViaShadow(html: string): Promise<Deck> {
   const parsed = new DOMParser().parseFromString(html, "text/html");
   parsed.querySelectorAll("script, noscript, iframe").forEach((el) => el.remove());
+  const layoutWidth = hasExplicitSlides(parsed.body) ? SLIDE_WIDTH : detectInitialLayoutWidth(html);
 
   const host = document.createElement("div");
   host.style.cssText =
-    "position:fixed;left:-20000px;top:0;width:1920px;height:1080px;overflow:visible;pointer-events:none;";
+    `position:fixed;left:-20000px;top:0;width:${layoutWidth}px;height:1080px;overflow:visible;pointer-events:none;`;
   document.body.append(host);
   try {
     const shadow = host.attachShadow({ mode: "open" });
@@ -1366,7 +1416,7 @@ async function flattenViaShadow(html: string): Promise<Deck> {
     // fixed` descendants (counters, logos), which would otherwise position
     // against the real viewport and land off-slide.
     reset.textContent =
-      ":host{all:initial;display:block}.__body{position:relative;width:1920px;min-height:1080px;margin:0;transform:translateZ(0);font-family:Inter,system-ui,sans-serif}";
+      `:host{all:initial;display:block}.__body{position:relative;width:${layoutWidth}px;min-height:1080px;margin:0;transform:translateZ(0);font-family:Inter,system-ui,sans-serif}`;
     shadow.append(reset);
 
     parsed.querySelectorAll('link[rel~="stylesheet"]').forEach((link) => {
@@ -1382,7 +1432,7 @@ async function flattenViaShadow(html: string): Promise<Deck> {
     ensureFontStyles(fontCss);
     parsed.querySelectorAll("style").forEach((style) => {
       const clone = document.createElement("style");
-      clone.textContent = rewriteCss(style.textContent ?? "");
+      clone.textContent = rewriteCss(style.textContent ?? "", layoutWidth);
       shadow.append(clone);
     });
     // The wrapper stands in for both <html> and <body>: theme switches live on
@@ -1395,12 +1445,12 @@ async function flattenViaShadow(html: string): Promise<Deck> {
       wrapper.setAttribute(attr.name, attr.value);
     }
     const inlineRoot = [htmlEl.getAttribute("style"), parsed.body.getAttribute("style")].filter(Boolean).join(";");
-    if (inlineRoot) wrapper.setAttribute("style", rewriteCss(inlineRoot));
+    if (inlineRoot) wrapper.setAttribute("style", rewriteCss(inlineRoot, layoutWidth));
     wrapper.innerHTML = parsed.body.innerHTML;
     // Inline vw/vh on elements too.
     wrapper.querySelectorAll<HTMLElement>("[style]").forEach((el) => {
       const inline = el.getAttribute("style") ?? "";
-      if (/\d(vw|vh)\b/.test(inline)) el.setAttribute("style", rewriteCss(inline));
+      if (/\d(vw|vh)\b/.test(inline)) el.setAttribute("style", rewriteCss(inline, layoutWidth));
     });
     shadow.append(wrapper);
 

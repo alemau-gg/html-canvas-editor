@@ -1807,3 +1807,217 @@ button.btn:disabled {
   padding: 0 6px;
   font-variant-numeric: tabular-nums;
 }
+
+/* --- Expandable "+ Add" popover & quick text scale controls --- */
+.add-menu-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.add-menu-wrap #add-menu-btn[aria-expanded="true"] {
+  background: var(--accent-hover);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.add-popover {
+  position: absolute;
+  top: calc(100% + 8px);
+  left: 0;
+  z-index: 90;
+  width: 296px;
+  padding: 10px;
+  border-radius: 12px;
+  background: var(--panel);
+  border: 1px solid var(--line-strong);
+  box-shadow: 0 18px 44px rgba(0, 0, 0, 0.42);
+}
+
+.add-popover[hidden] {
+  display: none !important;
+}
+
+.add-popover-head {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+  padding: 2px 6px 8px;
+  letter-spacing: 0.02em;
+}
+
+.add-tile-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.add-tile {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 8px 9px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: var(--panel-2);
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.12s ease, background 0.12s ease, transform 0.08s ease;
+}
+
+.add-tile:hover {
+  background: var(--panel-3);
+  border-color: var(--accent);
+  transform: translateY(-1px);
+}
+
+.add-tile-icon {
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.add-tile-text {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.add-tile-text strong {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+  line-height: 1.2;
+}
+
+.add-tile-text small {
+  font-size: 11px;
+  color: var(--muted);
+  line-height: 1.2;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.text-scale-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  padding: 2px;
+}
+
+.text-scale-btn {
+  min-width: 30px;
+  height: 24px;
+  padding: 0 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+  border: none !important;
+  background: transparent;
+}
+
+.text-scale-btn:hover {
+  background: var(--panel-3);
+}
+
+/* --- First-class Arrow component & endpoints --- */
+.el[data-type="arrow"] {
+  overflow: visible;
+  pointer-events: none;
+}
+
+.el[data-type="arrow"] .arrow-svg {
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+  display: block;
+}
+
+.el[data-type="arrow"] .arrow-hit,
+.el[data-type="arrow"] .arrow-shaft,
+.el[data-type="arrow"] .arrow-head {
+  pointer-events: stroke;
+  cursor: grab;
+}
+
+.el[data-type="arrow"] .arrow-head {
+  pointer-events: all;
+}
+
+.el[data-type="arrow"] .arrow-label {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-weight: 600;
+  white-space: nowrap;
+  line-height: 1.3;
+  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.14);
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  pointer-events: auto;
+  cursor: text;
+  min-width: 24px;
+  text-align: center;
+}
+
+.el[data-type="arrow"] .arrow-label[data-empty="true"] {
+  display: none;
+}
+
+.el[data-type="arrow"].editing .arrow-label[data-empty="true"] {
+  display: inline-block;
+  min-width: 68px;
+  outline: 2px solid var(--accent);
+}
+
+.arrow-handle {
+  position: absolute;
+  width: 13px;
+  height: 13px;
+  margin: -6.5px 0 0 -6.5px;
+  border-radius: 50%;
+  background: var(--handle-fill);
+  border: 2.5px solid var(--handle);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35);
+  pointer-events: auto;
+  cursor: grab;
+  z-index: 4;
+  transition: transform 0.1s ease, background 0.1s ease;
+}
+
+.arrow-handle:hover {
+  transform: scale(1.22);
+  background: var(--accent);
+  border-color: #fff;
+}
+
+.arrow-handle.bend {
+  width: 11px;
+  height: 11px;
+  margin: -5.5px 0 0 -5.5px;
+  background: var(--accent);
+  border: 2px solid #fff;
+}
+
+/* Readable UI font sizing across chrome */
+.btn {
+  font-size: 12.5px;
+}
+
+.ctx-item {
+  font-size: 13px;
+}
+
+.props .field > span {
+  font-size: 12px;
+}

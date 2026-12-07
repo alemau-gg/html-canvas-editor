@@ -1,6 +1,7 @@
 import { resolveComponentBorder } from "./color.ts";
 import { ANIMATION_KEYFRAMES } from "./html.ts";
 import type { SlideComponent } from "./types.ts";
+import { renderArrowSvgMarkup, syncArrowBounds } from "./types.ts";
 
 const SAFE_INLINE_TAGS = new Set([
   "STRONG",
@@ -136,58 +137,62 @@ function canRenderInlineHtml(component: SlideComponent): boolean {
  * so it can be selected, moved and pre-filled without stealing the pointer.
  */
 export function componentNode(component: SlideComponent, fillable = false): HTMLElement {
+  const normalized = component.type === "arrow" ? syncArrowBounds(component) : component;
   const el = document.createElement("div");
   el.className = "el";
-  el.dataset.id = component.id;
-  el.dataset.type = component.type;
-  el.style.left = `${component.x}px`;
-  el.style.top = `${component.y}px`;
-  el.style.width = `${component.width}px`;
-  el.style.height = `${component.height}px`;
-  el.style.opacity = String(component.opacity);
-  el.style.borderRadius = component.borderRadius != null ? `${component.borderRadius}px` : "";
-  el.style.background = component.background ?? "";
-  el.style.border = resolveComponentBorder(component);
-  el.style.padding = component.padding != null ? `${component.padding}px` : "";
-  el.style.margin = component.margin != null ? `${component.margin}px` : "";
-  el.style.boxShadow = component.boxShadow ?? "";
+  el.dataset.id = normalized.id;
+  el.dataset.type = normalized.type;
+  el.style.left = `${normalized.x}px`;
+  el.style.top = `${normalized.y}px`;
+  el.style.width = `${normalized.width}px`;
+  el.style.height = `${normalized.height}px`;
+  el.style.opacity = String(normalized.opacity);
+  el.style.borderRadius = normalized.borderRadius != null ? `${normalized.borderRadius}px` : "";
+  el.style.background = normalized.background ?? "";
+  el.style.border = resolveComponentBorder(normalized);
+  el.style.padding = normalized.padding != null ? `${normalized.padding}px` : "";
+  el.style.margin = normalized.margin != null ? `${normalized.margin}px` : "";
+  el.style.boxShadow = normalized.boxShadow ?? "";
 
-  if (component.type === "text" || component.type === "input") {
-    const isInput = component.type === "input";
+  if (normalized.type === "text" || normalized.type === "input") {
+    const isInput = normalized.type === "input";
     const text = document.createElement(isInput && fillable ? "textarea" : "div");
     text.className = "text";
     if (text instanceof HTMLTextAreaElement) {
-      text.value = component.text ?? "";
-      text.placeholder = component.placeholder ?? "";
+      text.value = normalized.text ?? "";
+      text.placeholder = normalized.placeholder ?? "";
       text.spellcheck = false;
-      text.setAttribute("aria-label", component.name);
-    } else if (!isInput && canRenderInlineHtml(component)) {
+      text.setAttribute("aria-label", normalized.name);
+    } else if (!isInput && canRenderInlineHtml(normalized)) {
       const template = document.createElement("template");
-      template.innerHTML = component.html!;
+      template.innerHTML = normalized.html!;
       for (const child of [...template.content.childNodes]) {
         const clean = sanitizeInlineNode(child, document);
         if (clean) text.append(clean);
       }
     } else {
-      text.textContent = component.text ?? "";
-      if (isInput) text.dataset.placeholder = component.placeholder ?? "";
+      text.textContent = normalized.text ?? "";
+      if (isInput) text.dataset.placeholder = normalized.placeholder ?? "";
     }
-    text.style.fontSize = `${component.fontSize ?? 32}px`;
-    text.style.fontWeight = String(component.fontWeight ?? 500);
-    text.style.fontFamily = component.fontFamily ?? "Inter, system-ui, sans-serif";
-    text.style.fontStyle = component.fontStyle ?? "normal";
-    text.style.textDecoration = component.textDecoration ?? "none";
-    text.style.color = component.color ?? "#111827";
-    text.style.textAlign = component.textAlign ?? "left";
-    text.style.lineHeight = String(component.lineHeight ?? 1.25);
-    text.style.letterSpacing = component.letterSpacing != null ? `${component.letterSpacing}px` : "";
+    text.style.fontSize = `${normalized.fontSize ?? 32}px`;
+    text.style.fontWeight = String(normalized.fontWeight ?? 500);
+    text.style.fontFamily = normalized.fontFamily ?? "Inter, system-ui, sans-serif";
+    text.style.fontStyle = normalized.fontStyle ?? "normal";
+    text.style.textDecoration = normalized.textDecoration ?? "none";
+    text.style.color = normalized.color ?? "#111827";
+    text.style.textAlign = normalized.textAlign ?? "left";
+    text.style.lineHeight = String(normalized.lineHeight ?? 1.25);
+    text.style.letterSpacing = normalized.letterSpacing != null ? `${normalized.letterSpacing}px` : "";
     el.append(text);
-  } else if (component.type === "image") {
-    if (component.src) {
+  } else if (normalized.type === "arrow") {
+    const { svg, labelHtml, midLocalX, midLocalY } = renderArrowSvgMarkup(normalized);
+    el.innerHTML = `${svg}${labelHtml || `<div class="arrow-label text" data-empty="true" style="left:${Math.round(midLocalX * 10) / 10}px;top:${Math.round(midLocalY * 10) / 10}px;color:${normalized.strokeColor || normalized.color || "#2563eb"};border-color:${normalized.strokeColor || normalized.color || "#2563eb"};font-size:${normalized.fontSize ?? 15}px;font-weight:${normalized.fontWeight ?? 600};font-family:${normalized.fontFamily ?? "Inter, system-ui, sans-serif"}"></div>`}`;
+  } else if (normalized.type === "image") {
+    if (normalized.src) {
       const img = document.createElement("img");
-      img.src = component.src;
-      img.alt = component.name;
-      img.style.objectFit = component.objectFit ?? "cover";
+      img.src = normalized.src;
+      img.alt = normalized.name;
+      img.style.objectFit = normalized.objectFit ?? "cover";
       el.append(img);
     } else {
       const ph = document.createElement("div");
@@ -195,8 +200,8 @@ export function componentNode(component: SlideComponent, fillable = false): HTML
       ph.textContent = "Drop an image";
       el.append(ph);
     }
-  } else if (component.type === "html") {
-    el.innerHTML = component.html ?? "";
+  } else if (normalized.type === "html") {
+    el.innerHTML = normalized.html ?? "";
   }
   return el;
 }
