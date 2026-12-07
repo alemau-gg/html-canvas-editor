@@ -425,8 +425,9 @@ button.btn.sm-insert.active {
 
 /* Workspace grid */
 .workspace {
+  position: relative;
   display: grid;
-  grid-template-columns: var(--rail-w) minmax(0, 1fr) var(--props-w);
+  grid-template-columns: var(--rail-w) minmax(0, 1fr);
   min-width: 0;
   min-height: 0;
   overflow: hidden;
@@ -445,8 +446,16 @@ button.btn.sm-insert.active {
 }
 
 .props {
-  border-right: 0;
-  border-left: 1px solid var(--line);
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  bottom: 10px;
+  width: var(--props-w);
+  max-width: calc(100% - 20px);
+  z-index: 30;
+  border: 1px solid var(--line-strong);
+  border-radius: 12px;
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.38);
 }
 
 .rail h2,
@@ -625,9 +634,6 @@ button.btn.sm-insert.active {
 }
 .viewport-wrap {
   grid-column: 2;
-}
-.props {
-  grid-column: 3;
 }
 
 #app[data-layers-open="false"],
@@ -1543,46 +1549,73 @@ button.btn.play:disabled {
   border: 0;
 }
 
-/* Overlapping elements switcher in inspector */
-.overlap-stack {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
-}
-
-.overlap-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  max-width: 100%;
-  height: 24px;
-  padding: 0 8px;
-  border: 1px solid var(--line-strong);
-  border-radius: 999px;
+/* Right-click context menu */
+.context-menu {
+  position: absolute;
+  z-index: 60;
+  min-width: 196px;
+  max-width: 240px;
+  padding: 5px;
   background: var(--panel);
-  color: var(--muted);
-  font-size: 11px;
-  cursor: pointer;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  border: 1px solid var(--line-strong);
+  border-radius: 10px;
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.44);
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  user-select: none;
 }
 
-.overlap-pill:hover {
-  background: var(--panel-2);
+.context-menu[hidden] {
+  display: none !important;
+}
+
+.ctx-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  padding: 6px 9px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
   color: var(--text);
+  font-family: var(--font);
+  font-size: 12px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
 }
 
-.overlap-pill[data-active="true"] {
+.ctx-item:hover:not(:disabled) {
   background: var(--accent-soft);
   color: var(--text);
-  border-color: color-mix(in srgb, var(--accent) 55%, transparent);
 }
 
-.overlap-pill small {
-  text-transform: uppercase;
-  font-size: 9px;
-  color: var(--faint);
+.ctx-item.danger {
+  color: var(--danger);
+}
+
+.ctx-item.danger:hover:not(:disabled) {
+  background: rgba(239, 68, 68, 0.14);
+  color: var(--danger);
+}
+
+.ctx-item:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.ctx-shortcut {
+  color: var(--muted);
+  font-size: 10.5px;
+}
+
+.ctx-divider {
+  height: 1px;
+  margin: 4px 6px;
+  background: var(--line-strong);
 }
 
 /* Filmstrip */

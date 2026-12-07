@@ -79,6 +79,9 @@ function sanitizeInlineNode(node: Node, doc: Document): Node | null {
     return doc.createElement(tag.toLowerCase());
   }
   const frag = doc.createDocumentFragment();
+  if ((tag === "DIV" || tag === "P") && node.previousSibling) {
+    frag.append(doc.createElement("br"));
+  }
   for (const child of [...node.childNodes]) {
     const cleanChild = sanitizeInlineNode(child, doc);
     if (cleanChild) frag.append(cleanChild);
@@ -112,7 +115,7 @@ export function sanitizeInlineHtmlFragment(rawHtml: string): string | undefined 
     if (clean) holder.append(clean);
   }
   const cleaned = holder.innerHTML.trim();
-  return /<(strong|b|em|i|u|s|mark|small|sub|sup|code|a|span)\b/i.test(cleaned) ? cleaned : undefined;
+  return /<(strong|b|em|i|u|s|mark|small|sub|sup|code|a|span|br)\b/i.test(cleaned) ? cleaned : undefined;
 }
 
 function canRenderInlineHtml(component: SlideComponent): boolean {

@@ -388,7 +388,7 @@ function measureNaturalBounds(root: Element, rootRect: DOMRect): { width: number
  */
 function resolveHorizontalTextOverlaps(components: SlideComponent[]) {
   const texts = components.filter(
-    (c) => c.type === "text" && (!c.textAlign || c.textAlign === "left") && (c.text?.trim().length ?? 0) > 0,
+    (c) => c.type === "text" && c.textAlign !== "center" && c.textAlign !== "right" && (c.text?.trim().length ?? 0) > 0,
   );
   for (let i = 0; i < texts.length; i++) {
     for (let j = i + 1; j < texts.length; j++) {
@@ -501,7 +501,9 @@ function flattenSlideEl(root: Element, index: number, isSlideDeck = true): Slide
     const lineHeight =
       Number.parseFloat(style.lineHeight) / Math.max(Number.parseFloat(style.fontSize) || 24, 1) || 1.25;
     const letterSpacing = Number.parseFloat(style.letterSpacing) * scale;
-    const textAlign = (style.textAlign as SlideComponent["textAlign"]) || "left";
+    const rawAlign = (style.textAlign || "").toLowerCase();
+    const textAlign: NonNullable<SlideComponent["textAlign"]> =
+      rawAlign === "center" ? "center" : rawAlign === "right" || rawAlign === "end" ? "right" : "left";
 
     const wrappedInlineOnly =
       !hasNonInlineSiblings &&
@@ -549,19 +551,26 @@ function flattenSlideEl(root: Element, index: number, isSlideDeck = true): Slide
     let rawWidth = contentWidth;
     let rawHeight = Math.max(contentBottom - contentTop, textRect?.height ?? 0);
 
+    const rawSingleLineH = (fontSize / Math.max(scale, 0.01)) * lineHeight;
     if (textRect) {
       rawTop = textRect.top;
-      rawHeight = Math.max(textRect.height, ( fontSize / Math.max(scale, 0.01) ) * lineHeight);
+      rawHeight = Math.max(textRect.height, rawSingleLineH);
+      const boundedRight = Math.min(contentRight, Math.max(rootRect.right, textRect.right));
+      const isSingleLine = textRect.height <= rawSingleLineH * 1.65 && !text.includes("\n");
       if (!hasNonInlineSiblings && (textAlign === "center" || textAlign === "right")) {
         rawLeft = contentLeft;
-        rawWidth = Math.max(contentWidth, textRect.width);
+        rawWidth = Math.max(boundedRight - contentLeft, textRect.width);
+      } else if (isSingleLine && textAlign === "left") {
+        rawLeft = hasNonInlineSiblings || textRect.left > contentLeft + 1.5 ? textRect.left : Math.max(contentLeft, textRect.left);
+        const tightWidth = Math.ceil(textRect.width * 1.14 + Math.max(18, fontSize * 0.85));
+        rawWidth = Math.max(8, Math.min(Math.max(textRect.width, boundedRight - rawLeft), tightWidth));
       } else if (hasNonInlineSiblings || textRect.left > contentLeft + 1.5) {
         // Text is offset to the right of a badge, float, bullet, or sibling element
         rawLeft = textRect.left;
-        rawWidth = Math.max(textRect.width, contentRight - textRect.left);
+        rawWidth = Math.max(textRect.width, boundedRight - textRect.left);
       } else {
         rawLeft = Math.max(contentLeft, textRect.left);
-        rawWidth = Math.max(textRect.width, contentRight - rawLeft);
+        rawWidth = Math.max(textRect.width, boundedRight - rawLeft);
       }
     }
 

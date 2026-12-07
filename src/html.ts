@@ -109,7 +109,8 @@ function renderComponent(component: SlideComponent): string {
   // Every style value is attribute-escaped: computed font stacks carry double
   // quotes ("STK Bureau Sans"), which would otherwise end the attribute early
   // and drop the font and everything declared after it.
-  const common = `data-component="${component.type}" data-id="${component.id}" data-name="${escapeHtml(component.name)}" style="${escapeHtml(cssSize(component))}"`;
+  const groupAttr = component.groupId ? ` data-group="${escapeHtml(component.groupId)}"` : "";
+  const common = `data-component="${component.type}" data-id="${component.id}" data-name="${escapeHtml(component.name)}"${groupAttr} style="${escapeHtml(cssSize(component))}"`;
 
   if (component.type === "text") {
     const innerMarkup = canExportInlineHtml(component)
@@ -420,6 +421,7 @@ function parseExportedDeck(html: string): Deck | null {
         padding: styleValue(boxStyle, "padding") ? px(styleValue(boxStyle, "padding"), 0) : undefined,
         margin: styleValue(boxStyle, "margin") ? px(styleValue(boxStyle, "margin"), 0) : undefined,
         boxShadow: styleValue(boxStyle, "box-shadow") || undefined,
+        groupId: unescapeHtml(attr(tag, "data-group")) || undefined,
       };
       if (type === "text") {
         const textStyle = unescapeHtml(inner.match(/style="([^"]*)"/)?.[1] ?? "");
