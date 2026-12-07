@@ -12,7 +12,7 @@
     />
   </head>
   <body>
-    <div id="app" data-layers-open="false" data-props-open="true" data-filmstrip="true">
+    <div id="app" data-layers-open="false" data-props-open="false" data-filmstrip="false">
       <header class="topbar">
         <div class="topbar-left">
           <div class="brand">
@@ -62,7 +62,7 @@
           <button class="btn icon ghost" id="layers-toggle-btn" type="button" title="Toggle layers list" aria-label="Toggle layers list" aria-pressed="false">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 3 9 4.5-9 4.5-9-4.5L12 3Z" /><path d="m3 12 9 4.5 9-4.5" /><path d="m3 16.5 9 4.5 9-4.5" /></svg>
           </button>
-          <button class="btn icon ghost" id="inspector-toggle-btn" type="button" title="Toggle style menu" aria-label="Toggle style menu" aria-pressed="true">
+          <button class="btn icon ghost" id="inspector-toggle-btn" type="button" title="Toggle style menu" aria-label="Toggle style menu" aria-pressed="false">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" y1="21" x2="4" y2="14" /><line x1="4" y1="10" x2="4" y2="3" /><line x1="12" y1="21" x2="12" y2="12" /><line x1="12" y1="8" x2="12" y2="3" /><line x1="20" y1="21" x2="20" y2="16" /><line x1="20" y1="12" x2="20" y2="3" /><line x1="2" y1="14" x2="6" y2="14" /><line x1="10" y1="8" x2="14" y2="8" /><line x1="18" y1="16" x2="22" y2="16" /></svg>
           </button>
           <button class="btn play" id="play-btn" type="button" title="Play animations" aria-label="Play animations">
@@ -158,6 +158,7 @@
           </div>
         </div>
         <aside class="props" id="props"></aside>
+        <div id="context-menu" class="context-menu" role="menu" hidden></div>
       </div>
       <div class="filmstrip" id="filmstrip">
         <div class="thumbs" id="thumbs"></div>

@@ -278,3 +278,27 @@ test("preserves inline HTML formatting across export and falls back cleanly when
   assert.match(reExported, /Updated revenue figure confirmed for 2025\./);
   assert.ok(!reExported.includes("<strong>Current revenue.</strong>"));
 });
+
+test("round-trips component groupId via data-group attribute", () => {
+  const deck = emptyDeck("Grouping Test");
+  const card = {
+    ...defaultComponent("container", 80, 100),
+    width: 360,
+    height: 200,
+    groupId: "grp-card-1",
+  };
+  const heading = {
+    ...defaultComponent("text", 100, 120),
+    text: "Bolton Group",
+    groupId: "grp-card-1",
+  };
+  deck.slides[0]!.components = [card, heading];
+
+  const exported = deckToHtml(deck);
+  assert.match(exported, /data-group="grp-card-1"/);
+
+  const bare = exported.replace(/<script type="application\/json" id="deck-data">[\s\S]*?<\/script>/, "");
+  const restored = htmlToDeck(bare);
+  assert.equal(restored.slides[0]!.components[0]?.groupId, "grp-card-1");
+  assert.equal(restored.slides[0]!.components[1]?.groupId, "grp-card-1");
+});

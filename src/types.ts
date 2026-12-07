@@ -46,6 +46,8 @@ export type SlideComponent = {
   margin?: number;
   boxShadow?: string;
   html?: string;
+  /** Optional group identifier so grouped items select and move together. */
+  groupId?: string;
 };
 
 /**

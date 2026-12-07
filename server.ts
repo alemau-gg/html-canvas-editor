@@ -335,10 +335,11 @@ export function createServer(baseUrl = ""): McpServer {
     { name: "langdock-slide-canvas", version: "0.3.0" },
     {
       instructions: [
-        "Interactive HTML & Slide Canvas: a visual drag-and-drop editor for reports, dashboards, one-pagers, infographics, web layouts (`mode: \"free\"`, default), AND 16:9 presentation slide decks (`mode: \"slide\"`). It opens arbitrary HTML pages, slide decks, and PowerPoint (.pptx) files alike, and exports HTML or PowerPoint.",
-        "Default to `mode: \"free\"` (unboxed canvas that scales and grows to fit any HTML content) unless the user specifically asks for slides or a presentation (`mode: \"slide\"`).",
-        "SINGLE-CANVAS BIDIRECTIONAL WORKFLOW: Call `open_slide_canvas` ONLY ONCE to open the canvas in the conversation and keep its `deckId`. When the user edits elements visually in the canvas, their edits are saved automatically to that `deckId`. Before making follow-up changes to an existing canvas, call `read_canvas` to inspect the user's latest visual edits and HTML. Then call `update_canvas` with the same `deckId` to update the already-open canvas live in place without spawning a duplicate canvas card in chat.",
-        "If the user attached an .html or .pptx file, pass it in the `file` parameter directly; never read the file or paste its path into `html`.",
+        "Interactive HTML & Slide Canvas: a visual editor where users can click to edit text inline, drag, resize, group, and customize reports, dashboards, one-pagers, web layouts (`mode: \"free\"`, default), and 16:9 slide decks (`mode: \"slide\"`).",
+        "RULE 1 — OPENING A FILE OR NEW CANVAS: Whenever the user asks to open, view, load, render, or create an HTML or PowerPoint file/document/page in the canvas (and no canvas widget is open yet in this conversation), ALWAYS call `open_slide_canvas` FIRST. Never call `read_canvas` or `update_canvas` before `open_slide_canvas` has opened a canvas.",
+        "RULE 2 — FOLLOW-UP EDITS TO AN ALREADY-OPEN CANVAS: Once `open_slide_canvas` has opened a canvas and returned its `deckId`, the user's inline text and visual edits are saved automatically to that `deckId`. Before making follow-up changes to that open canvas, call `read_canvas` to get the user's latest edits, then call `update_canvas` with that `deckId` to update the existing widget live in place without spawning a duplicate card.",
+        "Default to `mode: \"free\"` (unboxed page canvas that fits full pages and tall reports naturally) unless the user specifically asks for 16:9 presentation slides (`mode: \"slide\"`).",
+        "If the user attached an .html or .pptx file, pass it in the `file` parameter of `open_slide_canvas` directly; never paste a file path into `html`.",
         "Only call `export_slides_html` or `export_slides_pptx` when the user asks for a file download. Do not call `save_deck`; the canvas UI uses it internally.",
       ].join(" "),
     },
@@ -350,10 +351,9 @@ export function createServer(baseUrl = ""): McpServer {
     {
       title: "Open HTML / slide canvas",
       description: [
-        "Open the interactive visual canvas for reports, dashboards, one-pagers, arbitrary HTML layouts (`mode: \"free\"`, default), or 16:9 slide decks (`mode: \"slide\"`).",
-        "Call this once to open the canvas card. For follow-up edits to an already-open canvas, prefer `read_canvas` + `update_canvas` so the existing canvas updates live in place instead of opening a second canvas card.",
-        "If `deckId` is passed along with `html`, `file`, `title`, or `mode`, updates that existing canvas in place. If `deckId` is passed alone, reopens that canvas.",
-        "If the user attached an .html or .pptx file, pass it in `file`. Use `html` only for raw HTML markup you wrote yourself.",
+        "CALL THIS FIRST whenever the user asks to open, load, view, render, or edit an HTML file, PowerPoint (.pptx), document, report, dashboard, or slide deck in the visual canvas editor.",
+        "Opens the interactive editor widget in the chat (defaulting to unboxed `mode: \"free\"` page view so full pages and tall reports fit naturally without clipping; pass `mode: \"slide\"` only for 16:9 slides).",
+        "If the user attached an .html or .pptx file, pass it in `file`. Use `html` only for raw HTML markup. Once opened, use `read_canvas` + `update_canvas` for follow-up changes to the same `deckId`.",
       ].join(" "),
       inputSchema: {
         file: fileSchema.optional(),
@@ -421,8 +421,8 @@ export function createServer(baseUrl = ""): McpServer {
     {
       title: "Read canvas state",
       description: [
-        "Read the latest state and HTML of an open canvas, including all visual edits the user made directly in the canvas UI (edited text, moved or resized elements, colors, layout mode, added or removed layers).",
-        "Pass `deckId` from `open_slide_canvas`, or omit `deckId` to read the most recently active canvas. Always call `read_canvas` before `update_canvas` when refining or building on what is currently on the canvas.",
+        "Read the latest state and HTML of an ALREADY-OPEN canvas (including all inline text and visual edits made by the user in the UI).",
+        "Use this ONLY after `open_slide_canvas` has already opened a canvas in the conversation. Always call `read_canvas` before `update_canvas` when making follow-up edits so the user's changes are preserved.",
       ].join(" "),
       inputSchema: {
         deckId: deckIdSchema.optional().describe("Deck id to read. Omit to read the most recently updated canvas."),
@@ -462,8 +462,8 @@ export function createServer(baseUrl = ""): McpServer {
     {
       title: "Update existing canvas in place",
       description: [
-        "Update an already-open canvas live in place without opening a duplicate canvas card in chat.",
-        "Call `read_canvas` first if you need to preserve visual edits the user made in the canvas UI. Pass the updated `html` (or `file`, `title`, `mode`) and `deckId` (defaults to the most recently active canvas). The open canvas refreshes automatically.",
+        "Update an ALREADY-OPEN canvas live in place without opening a duplicate widget card in chat.",
+        "Do NOT call this to open a file or document for the first time — call `open_slide_canvas` first. For follow-up edits to an open canvas, call `read_canvas` first to preserve the user's visual edits, then pass the updated `html` and `deckId` here.",
       ].join(" "),
       inputSchema: {
         deckId: deckIdSchema.optional().describe("Deck id of the open canvas to update. Omit to update the most recently active canvas."),
