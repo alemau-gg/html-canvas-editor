@@ -655,15 +655,6 @@ button.btn.sm-insert.active {
   display: none;
 }
 
-/* Inline card & side panel: full screen button lives in the top bar. */
-#maximize-btn {
-  display: none;
-}
-#app[data-mode="inline"] #maximize-btn,
-#app[data-mode="pip"] #maximize-btn {
-  display: inline-flex;
-}
-
 button.btn.topbar-panel-btn {
   height: 30px;
   padding: 0 9px;
