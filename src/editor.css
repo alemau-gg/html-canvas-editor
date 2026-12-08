@@ -103,7 +103,8 @@ textarea:focus-visible {
 
 #app {
   --rail-w: 204px;
-  --props-w: 280px;
+  --props-rail-w: 44px;
+  --props-w: 268px;
   display: grid;
   grid-template-rows: 48px minmax(0, 1fr) 82px;
   grid-template-columns: minmax(0, 1fr);
@@ -426,8 +427,7 @@ button.btn.sm-insert.active {
   overflow: hidden;
 }
 
-.rail,
-.props {
+.rail {
   background: var(--bg);
   border-right: 1px solid var(--line);
   overflow-y: auto;
@@ -438,17 +438,245 @@ button.btn.sm-insert.active {
   min-width: 0;
 }
 
+/* Thin hover-expandable floating right Style dock */
 .props {
   position: absolute;
   top: 10px;
   right: 10px;
-  bottom: 10px;
-  width: var(--props-w);
+  width: var(--props-rail-w);
   max-width: calc(100% - 20px);
+  max-height: min(var(--props-rail-h, 296px), calc(100% - 20px));
+  min-height: min(var(--props-rail-h, 296px), calc(100% - 20px));
+  padding: 0;
+  box-sizing: border-box;
   z-index: 30;
   border: 1px solid var(--line-strong);
+  border-radius: 14px;
+  background: color-mix(in srgb, var(--bg) 86%, transparent);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
+  overflow: hidden;
+  scrollbar-width: thin;
+  scrollbar-color: var(--line-strong) transparent;
+  transition:
+    width 220ms cubic-bezier(0.22, 1, 0.36, 1),
+    max-height 240ms cubic-bezier(0.22, 1, 0.36, 1),
+    min-height 240ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-radius 200ms ease,
+    background-color 180ms ease,
+    border-color 180ms ease,
+    box-shadow 220ms ease;
+}
+
+.props::-webkit-scrollbar {
+  width: 5px;
+}
+.props::-webkit-scrollbar-track {
+  background: transparent;
+}
+.props::-webkit-scrollbar-thumb {
+  background: var(--line-strong);
+  border-radius: 999px;
+}
+
+:root[data-theme="light"] .props {
+  background: color-mix(in srgb, var(--bg) 90%, transparent);
+  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.12);
+}
+
+.props[data-expanded="true"],
+.props:has(input:focus, textarea:focus, select:focus, :focus-visible) {
+  width: var(--props-w);
+  max-height: calc(100% - 20px);
+  min-height: 0;
   border-radius: 12px;
+  background: var(--bg);
+  border-color: var(--line-hover);
   box-shadow: 0 16px 40px rgba(0, 0, 0, 0.38);
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+
+:root[data-theme="light"] .props[data-expanded="true"],
+:root[data-theme="light"] .props:has(input:focus, textarea:focus, select:focus, :focus-visible) {
+  box-shadow: 0 14px 36px rgba(15, 23, 42, 0.18);
+}
+
+/* Collapsed thin icon rail */
+.props-rail-collapsed {
+  position: absolute;
+  top: 0;
+  right: 0;
+  width: calc(var(--props-rail-w) - 2px);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  padding: 7px 0;
+  box-sizing: border-box;
+  opacity: 1;
+  transform: translateX(0);
+  pointer-events: auto;
+  transition:
+    opacity 150ms ease 60ms,
+    transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.props[data-expanded="true"] .props-rail-collapsed,
+.props:has(input:focus, textarea:focus, select:focus, :focus-visible) .props-rail-collapsed {
+  opacity: 0;
+  transform: scale(0.92);
+  max-height: 0;
+  padding-top: 0;
+  padding-bottom: 0;
+  overflow: hidden;
+  pointer-events: none;
+  transition:
+    opacity 100ms ease,
+    transform 140ms ease;
+}
+
+.props-rail-collapsed * {
+  box-sizing: border-box;
+}
+
+.rail-type-badge,
+.rail-icon-btn,
+.rail-swatch-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 120ms ease, color 120ms ease, border-color 120ms ease, transform 120ms ease;
+}
+
+.rail-type-badge {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.rail-type-badge:hover {
+  background: color-mix(in srgb, var(--accent) 22%, transparent);
+}
+
+.rail-icon-btn:hover,
+.rail-swatch-btn:hover {
+  background: var(--panel-2);
+  color: var(--text);
+}
+
+.rail-icon-btn.danger:hover {
+  background: color-mix(in srgb, var(--danger) 18%, transparent);
+  color: var(--danger);
+}
+
+.rail-type-badge svg,
+.rail-icon-btn svg {
+  width: 15px;
+  height: 15px;
+}
+
+.rail-aa {
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: -0.03em;
+  line-height: 1;
+}
+
+.rail-text-color-icon {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 1px;
+  line-height: 1;
+}
+
+.rail-text-color-letter {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text);
+  line-height: 1;
+}
+
+.rail-text-color-bar {
+  width: 14px;
+  height: 4px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.28);
+}
+
+:root[data-theme="light"] .rail-text-color-bar {
+  border-color: rgba(15, 23, 42, 0.24);
+}
+
+.rail-swatch-dot {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  border: 1.5px solid var(--line-strong);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.14);
+  flex-shrink: 0;
+}
+
+.rail-swatch-dot.none {
+  background-image:
+    linear-gradient(45deg, #ccc 25%, transparent 25%),
+    linear-gradient(-45deg, #ccc 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, #ccc 75%),
+    linear-gradient(-45deg, transparent 75%, #ccc 75%);
+  background-size: 6px 6px;
+  background-position: 0 0, 0 3px, 3px -3px, -3px 0;
+  background-color: #fff;
+}
+
+.rail-sep {
+  width: 20px;
+  height: 1px;
+  background: var(--line);
+  flex-shrink: 0;
+}
+
+/* Expanded inner content (stable width prevents reflow/jitter during width animation) */
+.props-inner {
+  width: 100%;
+  min-width: calc(var(--props-w) - 18px);
+  max-width: calc(100vw - 22px);
+  padding: 10px;
+  box-sizing: border-box;
+  opacity: 0;
+  transform: translateX(4px);
+  pointer-events: none;
+  transition:
+    opacity 100ms ease,
+    transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.props[data-expanded="true"] .props-inner,
+.props:has(input:focus, textarea:focus, select:focus, :focus-visible) .props-inner {
+  opacity: 1;
+  transform: translateX(0);
+  pointer-events: auto;
+  transition:
+    opacity 180ms ease 50ms,
+    transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .props,
+  .props-rail-collapsed,
+  .props-inner {
+    transition: none;
+  }
 }
 
 .rail h2,
@@ -639,11 +867,7 @@ button.btn.sm-insert.active {
 }
 
 #app[data-props="compact"] {
-  --props-w: 244px;
-}
-#app[data-props-open="false"],
-#app[data-props="hidden"] {
-  --props-w: 0px;
+  --props-w: 260px;
 }
 #app[data-props-open="false"] .props,
 #app[data-props="hidden"] .props {
@@ -995,7 +1219,7 @@ button.btn.play:disabled {
  * Right Inspector Panel (.props): Zero Horizontal Overflow & Calm Accordions
  * ============================================================================ */
 
-.props * {
+.props-inner * {
   box-sizing: border-box;
   max-width: 100%;
 }
@@ -1491,7 +1715,7 @@ button.btn.play:disabled {
   min-width: 0;
   width: 100%;
   height: 28px;
-  padding: 0 6px;
+  padding: 0 4px;
   border: 1px solid var(--line-strong);
   border-radius: 6px;
   background: var(--panel);
@@ -2300,5 +2524,12 @@ button.btn:disabled {
   #add-menu-btn {
     width: 26px;
     padding: 0;
+  }
+}
+
+@media (max-width: 300px) {
+  #app,
+  #app[data-props="compact"] {
+    --props-w: calc(100vw - 20px);
   }
 }
