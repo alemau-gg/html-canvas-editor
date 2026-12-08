@@ -24,8 +24,11 @@ const MAX_SNAPSHOTS = 200;
 type Entry<T> = { value: T; expires: number };
 type DeckListener = (deck: Deck) => void;
 
+type PdfHtmlSnapshot = { html: string; title: string };
+
 const decks = new Map<string, Entry<Deck>>();
 const snapshots = new Map<string, Entry<Deck>>();
+const pdfHtmlSnapshots = new Map<string, Entry<PdfHtmlSnapshot>>();
 const listeners = new Map<string, Set<DeckListener>>();
 
 /**
@@ -274,5 +277,19 @@ export const deckStore = {
     if (!isValidDeckId(id)) return undefined;
     prune(snapshots, false, MAX_SNAPSHOTS);
     return snapshots.get(id)?.value;
+  },
+
+  /** Immutable HTML copy for direct HTML-to-PDF export without creating a deck. */
+  snapshotPdfHtml(html: string, title = "Document"): string {
+    prune(pdfHtmlSnapshots, false, MAX_SNAPSHOTS);
+    const id = randomUUID();
+    pdfHtmlSnapshots.set(id, { value: { html, title }, expires: Date.now() + SNAPSHOT_TTL_MS });
+    return id;
+  },
+
+  readPdfHtmlSnapshot(id: string): PdfHtmlSnapshot | undefined {
+    if (!isValidDeckId(id)) return undefined;
+    prune(pdfHtmlSnapshots, false, MAX_SNAPSHOTS);
+    return pdfHtmlSnapshots.get(id)?.value;
   },
 };

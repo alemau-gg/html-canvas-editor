@@ -571,8 +571,46 @@ async function downloadPptx() {
   setStatus(isError ? "Host blocked the download link · ask the chat for the .pptx" : "PowerPoint opened in a new tab");
 }
 
+/**
+ * PDF is rendered on the server via headless Chromium from the exact deck on
+ * screen, so both standalone and hosted go through a snapshot.
+ */
+async function downloadPdf() {
+  editor.status = "Building PDF…";
+  editor.render();
+  if (!serverBase) {
+    setStatus("Cannot reach the editor server · ask the chat for the .pdf");
+    return;
+  }
+  void (standalone ? saveStandalone() : saveHosted()).catch(() => {
+    /* surfaced on explicit Save */
+  });
+  let url: string;
+  try {
+    url = `${await snapshotUrl()}.pdf`;
+  } catch (error) {
+    setStatus(error instanceof Error ? error.message : "Snapshot failed");
+    return;
+  }
+  if (standalone) {
+    const link = document.createElement("a");
+    link.href = url;
+    link.rel = "noopener";
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setStatus("Downloaded PDF");
+    return;
+  }
+  const { isError } = await app.openLink({ url });
+  setStatus(isError ? "Host blocked the download link · ask the chat for the .pdf" : "PDF opened in a new tab");
+}
+
 document.getElementById("pptx-btn")!.addEventListener("click", () => {
   void downloadPptx().catch((error) => setStatus(error instanceof Error ? error.message : "PowerPoint export failed"));
+});
+document.getElementById("pdf-btn")!.addEventListener("click", () => {
+  void downloadPdf().catch((error) => setStatus(error instanceof Error ? error.message : "PDF export failed"));
 });
 document.getElementById("save-btn")!.addEventListener("click", () => {
   void save().catch((error) => setStatus(error instanceof Error ? error.message : "Save failed"));
