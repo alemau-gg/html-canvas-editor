@@ -242,13 +242,28 @@ function deckResult(deck: Deck, extra?: string) {
   // Keep the model-facing text small: the deck itself (which can carry inline
   // images) only matters to the canvas, which gets it via structuredContent.
   const slides = deck.slides
-    .map((slide, index) => `${index + 1}. ${slide.name} (${slide.components.length} layers)`)
+    .map((slide, index) => {
+      const counts: Record<string, number> = {};
+      for (const comp of slide.components) {
+        counts[comp.type] = (counts[comp.type] ?? 0) + 1;
+      }
+      const breakdown = Object.entries(counts)
+        .map(([t, n]) => `${n} ${t}`)
+        .join(", ");
+      const detail = breakdown ? `${slide.components.length} layers: ${breakdown}` : `${slide.components.length} layers`;
+      return `${index + 1}. ${slide.name} (${detail})`;
+    })
     .join("\n");
+  const rawHtmlNote = deck.rawHtml
+    ? "\nrenderEngine: Full HTML + <style> CSS rendered in browser canvas and flattened into editable layers"
+    : "";
+  const antiLoopHint =
+    "\n\nIMPORTANT: Do NOT call open_slide_canvas again to test, probe, or edit — the card is already live in the user's chat. Use update_canvas with this deckId for any changes.";
   return {
     content: [
       {
         type: "text" as const,
-        text: `${header}deckId: ${deck.id}\nmode: ${deck.mode ?? "free"}\nrevision: ${deck.revision ?? 1}\n${deckSummary(deck)}\n${slides}`,
+        text: `${header}deckId: ${deck.id}\nmode: ${deck.mode ?? "free"}\nrevision: ${deck.revision ?? 1}${rawHtmlNote}\n${deckSummary(deck)}\n${slides}${antiLoopHint}`,
       },
     ],
     structuredContent: {
@@ -270,6 +285,7 @@ function formatCanvasState(deck: Deck, html: string): string {
     `updatedAt: ${deck.updatedAt}`,
     `canvasSize: ${deck.width}x${deck.height}`,
     `pages: ${deck.slides.length}`,
+    `nextAction: Pass deckId="${deck.id}" to update_canvas to modify this canvas in place. Do NOT call open_slide_canvas again.`,
     "",
     "### Layers by Page / Slide",
   ];
