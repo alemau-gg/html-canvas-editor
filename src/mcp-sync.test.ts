@@ -279,3 +279,65 @@ test("open_slide_canvas and update_canvas auto-detect mode when omitted and resp
     assert.equal((explicitSlide.structuredContent as { mode: string }).mode, "slide");
   });
 });
+
+
+test("open_slide_canvas and read_canvas preserve <style>, :root vars, position:absolute, grid cards, and emit anti-loop guidance", async () => {
+  await withMcpClient(async (client) => {
+    const styledHtml = `
+      <!DOCTYPE html>
+      <html>
+        <head>
+          <title>Styled Dashboard</title>
+          <style>
+            :root { --bg: #0f172a; --card: #1e293b; --accent: #38bdf8; }
+            body { background: var(--bg); color: #f8fafc; width: 1280px; }
+            .callout { position: absolute; left: 800px; top: 40px; width: 400px; height: 110px; background: var(--card); border: 2px solid var(--accent); border-radius: 14px; padding: 16px; }
+            .cards { display: flex; gap: 20px; margin-top: 180px; }
+            .card { background: var(--card); border-radius: 12px; padding: 20px; width: 360px; }
+            .metric { font-size: 32px; font-weight: 700; color: var(--accent); }
+          </style>
+        </head>
+        <body>
+          <div class="callout">
+            <div class="metric">Live Sync</div>
+            <span>All CSS rules parsed server-side</span>
+          </div>
+          <div class="cards">
+            <div class="card"><div class="metric">128</div><span>Active Workflows</span></div>
+            <div class="card"><div class="metric">99.9%</div><span>Success Rate</span></div>
+          </div>
+        </body>
+      </html>
+    `;
+
+    const opened = await client.callTool({
+      name: "open_slide_canvas",
+      arguments: {
+        title: "Styled Dashboard",
+        html: styledHtml,
+      },
+    });
+    assert.ok(!opened.isError);
+    const openText = (opened.content as Array<{ type: string; text?: string }>)[0]?.text ?? "";
+    assert.match(openText, /Do NOT call open_slide_canvas again/);
+    assert.match(openText, /Use update_canvas with this deckId/);
+    assert.match(openText, /layers:/);
+
+    const openStructured = opened.structuredContent as { deckId: string; deck: Deck };
+    const comps = openStructured.deck.slides[0]!.components;
+    assert.ok(comps.some((c) => c.type === "container" && c.x === 800 && c.y === 40 && c.background === "#1e293b"));
+    assert.ok(comps.some((c) => c.type === "text" && c.text === "Live Sync" && c.color === "#38bdf8"));
+    assert.ok(comps.some((c) => c.type === "text" && c.text === "128"));
+    assert.ok(comps.some((c) => c.type === "text" && c.text === "99.9%"));
+
+    const readRes = await client.callTool({
+      name: "read_canvas",
+      arguments: { deckId: openStructured.deckId },
+    });
+    assert.ok(!readRes.isError);
+    const readText = (readRes.content as Array<{ type: string; text?: string }>)[0]?.text ?? "";
+    assert.match(readText, /nextAction: Pass deckId="/);
+    assert.match(readText, /\[container\].*bg=#1e293b/);
+    assert.match(readText, /"Live Sync"/);
+  });
+});
