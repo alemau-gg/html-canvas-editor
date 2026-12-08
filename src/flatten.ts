@@ -1,4 +1,10 @@
 import { colorAlpha, cssColorValue, isTransparent, parseBorder } from "./color.ts";
+import {
+  ensureDeckFontImports,
+  getCustomFontUrls,
+  isAllowedFontUrl,
+  isStandardOrSystemFont,
+} from "./fonts.ts";
 import { detectDeclaredPageSize } from "./html.ts";
 import type { AnimationEffect, ArrowDash, ArrowHeads, ArrowStyle, BorderStyle, Deck, LayerAnimation, Slide, SlideComponent } from "./types.ts";
 import {
@@ -1531,9 +1537,9 @@ async function waitForAssets(scope: ParentNode, doc: Document): Promise<void> {
   await settle();
   await withTimeout(
     Promise.all([...doc.fonts].map((face) => face.load().catch(() => undefined))),
-    4000,
+    800,
   );
-  await withTimeout(doc.fonts.ready, 2500);
+  await withTimeout(doc.fonts.ready, 800);
   await settle();
 }
 
@@ -1568,29 +1574,6 @@ function applySlideMasterTemplates(scope: ParentNode, docTitle: string) {
   });
 }
 
-const ALLOWED_FONT_HOSTS = new Set([
-  "fonts.googleapis.com",
-  "fonts.bunny.net",
-  "use.typekit.net",
-  "api.fontshare.com",
-  "fonts.cdnfonts.com",
-  "rsms.me",
-]);
-
-function isAllowedFontUrl(rawUrl: string): boolean {
-  const trimmed = rawUrl.trim();
-  if (!trimmed || /["'()<>\s;]/.test(trimmed)) return false;
-  try {
-    const parsed = new URL(trimmed, "https://fonts.googleapis.com");
-    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return false;
-    const host = parsed.hostname.toLowerCase();
-    if (ALLOWED_FONT_HOSTS.has(host)) return true;
-    return (host === "cdn.jsdelivr.net" || host === "unpkg.com") && /@fontsource\//i.test(parsed.pathname);
-  } catch {
-    return false;
-  }
-}
-
 /**
  * The CSS the imported deck's typography depends on: webfont stylesheets and
  * `@font-face` rules. Everything else about the source layout is baked into
@@ -1598,6 +1581,9 @@ function isAllowedFontUrl(rawUrl: string): boolean {
  */
 export function collectFontCss(doc: Document): string {
   const parts: string[] = [];
+  for (const customUrl of getCustomFontUrls()) {
+    parts.push(`@import url("${customUrl}");`);
+  }
   doc.querySelectorAll('link[rel~="stylesheet"]').forEach((link) => {
     const href = (link.getAttribute("href") ?? "").trim();
     if (isAllowedFontUrl(href)) parts.push(`@import url("${href}");`);
@@ -1834,7 +1820,7 @@ function isIsolatedFamily(family: string): boolean {
 /** `BrandSans` + 500 → `BrandSans-500` (idempotent). */
 export function isolatedFamilyName(family: string, weight: number): string {
   const name = unquoteFamily(family);
-  if (!name || GENERIC_FONT.test(name) || isIsolatedFamily(name)) return name;
+  if (!name || GENERIC_FONT.test(name) || isStandardOrSystemFont(name) || isIsolatedFamily(name)) return name;
   const w = Number.isFinite(weight) ? Math.round(weight) : 400;
   return `${name}-${w}`;
 }
@@ -1863,7 +1849,7 @@ export function isolateFontFacesByWeight(fontCss: string): string {
     const familyMatch = body.match(/font-family\s*:\s*([^;}\n]+)/i);
     if (!familyMatch) return full;
     const family = unquoteFamily(familyMatch[1] ?? "");
-    if (!family || GENERIC_FONT.test(family) || isIsolatedFamily(family)) return full;
+    if (!family || GENERIC_FONT.test(family) || isStandardOrSystemFont(family) || isIsolatedFamily(family)) return full;
     const weightDecl = body.match(/font-weight\s*:\s*([^;}\n]+)/i)?.[1]?.trim();
     if (weightDecl && /^\d+\s+\d+$/.test(weightDecl)) {
       return full;
@@ -1936,7 +1922,7 @@ export function fontFamilyForWeight(
   const parts = fontFamily.split(",").map((part) => part.trim()).filter(Boolean);
   if (!parts.length) return fontFamily;
   const primary = unquoteFamily(parts[0] ?? "");
-  if (!primary || GENERIC_FONT.test(primary) || isIsolatedFamily(primary)) return fontFamily;
+  if (!primary || GENERIC_FONT.test(primary) || isStandardOrSystemFont(primary) || isIsolatedFamily(primary)) return fontFamily;
   if (variableFamilies?.has(primary.toLowerCase())) return fontFamily;
   const chosenWeight = resolveAvailableWeight(weight ?? 400, availableWeightsByBase?.get(primary));
   const isolated = isolatedFamilyName(primary, chosenWeight);
@@ -1965,7 +1951,12 @@ export function rewriteInlineHtmlFonts(
   const primary = unquoteFamily(parts[0] ?? "");
   if (!primary || GENERIC_FONT.test(primary)) return html;
   const baseFamily = primary.replace(/-\d{3}$/, "");
-  if (!baseFamily || GENERIC_FONT.test(baseFamily) || variableFamilies?.has(baseFamily.toLowerCase())) {
+  if (
+    !baseFamily ||
+    GENERIC_FONT.test(baseFamily) ||
+    isStandardOrSystemFont(baseFamily) ||
+    variableFamilies?.has(baseFamily.toLowerCase())
+  ) {
     return html;
   }
   const rest = parts.slice(1).map((p) => p.replaceAll('"', "'"));
@@ -2031,6 +2022,7 @@ export function prepareDeckFonts(deck: Deck): void {
       }
     }
   }
+  ensureDeckFontImports(deck);
 }
 
 /**

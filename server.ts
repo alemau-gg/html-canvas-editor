@@ -9,6 +9,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 // zod v4 API: `.meta({ format: "file" })` marks file attachment inputs for MCP hosts.
 import { z } from "zod/v4";
+import { getCspResourceDomains, getCustomFontUrls, getExtraFontHosts } from "./src/fonts.ts";
 import { deckToHtml, deckSummary, fileSlug, htmlToDeck } from "./src/html.ts";
 import { PDF_MIME, deckToPdf, htmlToPdf } from "./src/pdf.ts";
 import { PPTX_MIME, deckToPptx } from "./src/pptx.ts";
@@ -359,11 +360,20 @@ function unknownDeck(deckId: string) {
   );
 }
 
-async function readCanvasHtml(baseUrl: string): Promise<string> {
+export async function readCanvasHtml(baseUrl: string): Promise<string> {
   const html = await fs.readFile(path.join(rootDir, "dist", "mcp-app.html"), "utf8");
+  const customFontUrls = getCustomFontUrls();
+  const extraFontHosts = getExtraFontHosts();
+  const bootstrapGlobals = [
+    `window.__CANVAS_BASE__=${JSON.stringify(baseUrl)}`,
+    customFontUrls.length ? `window.__CUSTOM_FONT_URLS__=${JSON.stringify(customFontUrls)}` : "",
+    extraFontHosts.length ? `window.__EXTRA_FONT_HOSTS__=${JSON.stringify(extraFontHosts)}` : "",
+  ]
+    .filter(Boolean)
+    .join(";");
   // The app runs inside the host's sandbox origin, so it needs to know where
   // this server lives to open download links and live SSE streams.
-  return html.replace(BASE_URL_MARKER, `window.__CANVAS_BASE__=${JSON.stringify(baseUrl)}`);
+  return html.replace(BASE_URL_MARKER, bootstrapGlobals);
 }
 
 export function createServer(baseUrl = ""): McpServer {
@@ -542,13 +552,29 @@ export function createServer(baseUrl = ""): McpServer {
     server,
     CANVAS_URI,
     CANVAS_URI,
-    { mimeType: RESOURCE_MIME_TYPE },
+    {
+      mimeType: RESOURCE_MIME_TYPE,
+      _meta: {
+        ui: {
+          csp: {
+            resourceDomains: getCspResourceDomains(baseUrl),
+          },
+        },
+      },
+    },
     async () => ({
       contents: [
         {
           uri: CANVAS_URI,
           mimeType: RESOURCE_MIME_TYPE,
           text: await readCanvasHtml(baseUrl),
+          _meta: {
+            ui: {
+              csp: {
+                resourceDomains: getCspResourceDomains(baseUrl),
+              },
+            },
+          },
         },
       ],
     }),
