@@ -219,6 +219,8 @@ export class SlideEditor {
         : await flattenHtmlDocument(deckToHtml(this.deck));
       flattened.title = this.deck.title || flattened.title;
       flattened.id = this.deck.id;
+      if (this.deck.mode) flattened.mode = this.deck.mode;
+      if (this.deck.revision !== undefined) flattened.revision = this.deck.revision;
       this.deck = flattened;
       this.committed = snapshot(flattened);
       this.history = [];
@@ -3166,22 +3168,14 @@ export class SlideEditor {
       const activeCell = activeTableInfo && isTextual(selected) ? selected : null;
 
       props.innerHTML = `
-        <div class="essentials-card props-selected-card">
+        <div class="essentials-card props-selected-card ${activeTableInfo ? "table-props-card" : ""}">
           <div class="essentials-head">
             <div class="essentials-title">
-              <span class="essentials-icon">${SECTION_ICONS.layers}</span>
-              <strong>${group.length} items</strong>
+              <span class="essentials-icon">${activeTableInfo ? SECTION_ICONS.layout : SECTION_ICONS.layers}</span>
+              <strong>${activeTableInfo ? "Table" : `${group.length} items`}</strong>
+              ${activeTableInfo ? `<span class="table-summary-badge">${activeTableInfo.rows.length} × ${activeTableInfo.cols.length}</span>` : ""}
             </div>
             <div class="quick-actions">
-              <button class="quick-icon-btn" id="group-forward" type="button" title="Bring forward" aria-label="Bring forward">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M6 11l6-6 6 6" /></svg>
-              </button>
-              <button class="quick-icon-btn" id="group-backward" type="button" title="Send backward" aria-label="Send backward">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M6 13l6 6 6-6" /></svg>
-              </button>
-              <button class="quick-icon-btn" id="group-dup" type="button" title="Duplicate" aria-label="Duplicate">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="11" height="11" rx="2" /><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" /></svg>
-              </button>
               <button class="quick-icon-btn danger" id="group-del" type="button" title="Delete" aria-label="Delete">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M5 7h14M9 7V5h6v2M8 7l1 12h6l1-12" /></svg>
               </button>
@@ -3190,8 +3184,19 @@ export class SlideEditor {
               </button>
             </div>
           </div>
+          ${
+            activeTableInfo
+              ? `
+          <div class="preset-grid-2">
+            <button type="button" id="table-add-row">+ Add row</button>
+            <button type="button" id="table-remove-row" ${activeTableInfo.rows.length <= 1 ? "disabled" : ""}>− Remove row</button>
+            <button type="button" id="table-add-col">+ Add column</button>
+            <button type="button" id="table-remove-col" ${activeTableInfo.cols.length <= 1 ? "disabled" : ""}>− Remove column</button>
+          </div>`
+              : ""
+          }
           <div class="quick-bar props-quick-bar">
-            <div class="quick-row props-quick-row quick-row-colors ${anyTextual ? "" : "single"}">
+            <div class="quick-row props-quick-row ${anyTextual ? "quick-row-minimal" : "quick-row-colors single"}">
               ${
                 anyTextual
                   ? `<label class="quick-color-chip" title="Text color">
@@ -3206,61 +3211,52 @@ export class SlideEditor {
                 <span>Fill</span>
                 <input id="group-quick-bg" type="color" value="${bgHex}" />
               </label>
-            </div>
-            ${
-              anyTextual
-                ? `<div class="quick-row props-quick-row quick-row-type">
-                    <div class="quick-stepper" title="Scale text size">
+              ${
+                anyTextual
+                  ? `<div class="quick-stepper" title="Scale text size">
                       <button id="group-size-down" type="button" aria-label="Smaller text">A−</button>
                       <span>Size</span>
                       <button id="group-size-up" type="button" aria-label="Larger text">A+</button>
-                    </div>
-                  </div>`
-                : ""
-            }
+                    </div>`
+                  : ""
+              }
+            </div>
           </div>
         </div>
-
-        ${tableCardMarkup}
 
         ${
           activeCell
-            ? `
-        <div class="essentials-card props-selected-card">
-          <div class="essentials-head">
-            <div class="essentials-title">
-              <span class="essentials-icon">${SECTION_ICONS.text}</span>
-              <strong>Selected Cell (${escape(activeCell.name || "Cell")})</strong>
-            </div>
-          </div>
-          <div class="field">
-            <label>Cell text</label>
-            <textarea id="prop-text" rows="2">${escape(activeCell.text ?? "")}</textarea>
-          </div>
-          <div class="quick-bar props-quick-bar">
-            <div class="quick-row props-quick-row quick-row-colors">
-              <label class="quick-color-chip" title="Cell text color">
-                <span class="quick-color-dot" style="background:${cssColorToHex(activeCell.color ?? "#111827")}"></span>
-                <span>Cell text</span>
-                <input id="cell-text-color" type="color" value="${cssColorToHex(activeCell.color ?? "#111827")}" />
-              </label>
-              <label class="quick-color-chip" title="Cell background">
-                <span class="quick-color-dot ${isTransparent(activeCell.background) ? "none" : ""}" ${isTransparent(activeCell.background) ? "" : `style="background:${cssColorToHex(activeCell.background ?? "#ffffff")}"`}></span>
-                <span>Cell fill</span>
-                <input id="cell-bg-color" type="color" value="${isTransparent(activeCell.background) ? "#ffffff" : cssColorToHex(activeCell.background ?? "#ffffff")}" />
-              </label>
-            </div>
-            <div class="quick-row props-quick-row quick-row-type">
-              <button class="quick-toggle" id="cell-bold" type="button" data-active="${(activeCell.fontWeight ?? 400) >= 600}" title="Bold"><strong>B</strong></button>
-              <div class="quick-toggles-grid-3">
-                <button class="quick-toggle quick-pill-btn" id="cell-align-left" type="button" data-active="${(activeCell.textAlign ?? "left") === "left"}" title="Align left">Left</button>
-                <button class="quick-toggle quick-pill-btn" id="cell-align-center" type="button" data-active="${activeCell.textAlign === "center"}" title="Align center">Center</button>
-                <button class="quick-toggle quick-pill-btn" id="cell-align-right" type="button" data-active="${activeCell.textAlign === "right"}" title="Align right">Right</button>
-              </div>
-            </div>
-          </div>
-        </div>
-        `
+            ? this.accordionHtml(
+                "table-cell",
+                `Selected Cell (${escape(activeCell.name || "Cell")})`,
+                SECTION_ICONS.text,
+                `
+                  <div class="field">
+                    <label>Cell text</label>
+                    <textarea id="prop-text" rows="2">${escape(activeCell.text ?? "")}</textarea>
+                  </div>
+                  <div class="quick-row props-quick-row quick-row-colors">
+                    <label class="quick-color-chip" title="Cell text color">
+                      <span class="quick-color-dot" style="background:${cssColorToHex(activeCell.color ?? "#111827")}"></span>
+                      <span>Cell text</span>
+                      <input id="cell-text-color" type="color" value="${cssColorToHex(activeCell.color ?? "#111827")}" />
+                    </label>
+                    <label class="quick-color-chip" title="Cell background">
+                      <span class="quick-color-dot ${isTransparent(activeCell.background) ? "none" : ""}" ${isTransparent(activeCell.background) ? "" : `style="background:${cssColorToHex(activeCell.background ?? "#ffffff")}"`}></span>
+                      <span>Cell fill</span>
+                      <input id="cell-bg-color" type="color" value="${isTransparent(activeCell.background) ? "#ffffff" : cssColorToHex(activeCell.background ?? "#ffffff")}" />
+                    </label>
+                  </div>
+                  <div class="quick-row props-quick-row quick-row-type">
+                    <button class="quick-toggle" id="cell-bold" type="button" data-active="${(activeCell.fontWeight ?? 400) >= 600}" title="Bold"><strong>B</strong></button>
+                    <div class="quick-toggles-grid-3">
+                      <button class="quick-toggle quick-pill-btn" id="cell-align-left" type="button" data-active="${(activeCell.textAlign ?? "left") === "left"}" title="Align left">Left</button>
+                      <button class="quick-toggle quick-pill-btn" id="cell-align-center" type="button" data-active="${activeCell.textAlign === "center"}" title="Align center">Center</button>
+                      <button class="quick-toggle quick-pill-btn" id="cell-align-right" type="button" data-active="${activeCell.textAlign === "right"}" title="Align right">Right</button>
+                    </div>
+                  </div>
+                `,
+              )
             : ""
         }
 
@@ -3292,9 +3288,17 @@ export class SlideEditor {
 
         ${this.accordionHtml(
           "group-layout",
-          "Order & Position",
+          "Arrange & Position",
           SECTION_ICONS.layout,
           `
+            <div class="field">
+              <label>Quick actions</label>
+              <div class="preset-grid-2">
+                <button id="group-dup" type="button">Duplicate</button>
+                <button id="group-steps" type="button">Appear one by one</button>
+              </div>
+              ${group.some((c) => c.animation) ? `<button class="btn wide" id="group-anim-clear" type="button">Remove animations</button>` : ""}
+            </div>
             <div class="field">
               <label>Order on page</label>
               <div class="preset-grid-2">
@@ -3308,17 +3312,6 @@ export class SlideEditor {
               ${numField("Left", "group-x", bounds.x)}
               ${numField("Top", "group-y", bounds.y)}
             </div>
-          `,
-        )}
-
-        ${this.accordionHtml(
-          "group-anim",
-          "Entrance Animation",
-          SECTION_ICONS.sparkle,
-          `
-            <button class="btn wide" id="group-steps" type="button">Appear one by one</button>
-            ${group.some((c) => c.animation) ? `<button class="btn wide" id="group-anim-clear" type="button">Remove animations</button>` : ""}
-            <p class="hint">One click each, top to bottom and left to right.</p>
           `,
         )}
       `;
@@ -3475,15 +3468,6 @@ export class SlideEditor {
             <strong>${escape(TYPE_LABELS[selected.type] ?? "Item")}</strong>
           </div>
           <div class="quick-actions">
-            <button class="quick-icon-btn" id="prop-forward" type="button" title="Bring forward" aria-label="Bring forward">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M6 11l6-6 6 6" /></svg>
-            </button>
-            <button class="quick-icon-btn" id="prop-backward" type="button" title="Send backward" aria-label="Send backward">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M6 13l6 6 6-6" /></svg>
-            </button>
-            <button class="quick-icon-btn" id="prop-dup" type="button" title="Duplicate" aria-label="Duplicate">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="11" height="11" rx="2" /><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" /></svg>
-            </button>
             <button class="quick-icon-btn danger" id="prop-del" type="button" title="Delete" aria-label="Delete">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M5 7h14M9 7V5h6v2M8 7l1 12h6l1-12" /></svg>
             </button>
@@ -3497,27 +3481,22 @@ export class SlideEditor {
           ${
             selected.type === "arrow"
               ? `
-            <div class="quick-row props-quick-row">
+            <div class="quick-row props-quick-row quick-row-arrow-minimal">
               <label class="quick-color-chip" title="Arrow color">
                 <span class="quick-color-dot" style="background:${cssColorToHex(selected.strokeColor ?? "#4469fc")}"></span>
                 <span>Line</span>
                 <input id="quick-arrow-color" type="color" value="${cssColorToHex(selected.strokeColor ?? "#4469fc")}" />
               </label>
               <div class="quick-toggles">
-                <button class="quick-toggle" type="button" data-quick-arrow-heads="end" data-active="${(selected.arrowHeads ?? "end") === "end"}" title="One-way arrow">→</button>
-                <button class="quick-toggle" type="button" data-quick-arrow-heads="both" data-active="${selected.arrowHeads === "both"}" title="Two-way arrow">↔</button>
-                <button class="quick-toggle" type="button" data-quick-arrow-heads="none" data-active="${selected.arrowHeads === "none"}" title="Line only">—</button>
+                <button class="quick-toggle quick-pill-btn" type="button" data-quick-arrow-style="straight" data-active="${(selected.arrowStyle ?? "straight") === "straight"}" title="Straight arrow">Straight</button>
+                <button class="quick-toggle quick-pill-btn" type="button" data-quick-arrow-style="curved" data-active="${selected.arrowStyle === "curved"}" title="Curved arrow">Curved</button>
+                <button class="quick-toggle quick-pill-btn" type="button" data-quick-arrow-style="elbow" data-active="${selected.arrowStyle === "elbow"}" title="Corner connector">Corner</button>
               </div>
-            </div>
-            <div class="quick-row props-quick-row quick-row-grid-3">
-              <button class="quick-toggle quick-pill-btn" type="button" data-quick-arrow-style="straight" data-active="${(selected.arrowStyle ?? "straight") === "straight"}" title="Straight arrow">Straight</button>
-              <button class="quick-toggle quick-pill-btn" type="button" data-quick-arrow-style="curved" data-active="${selected.arrowStyle === "curved"}" title="Curved arrow">Curved</button>
-              <button class="quick-toggle quick-pill-btn" type="button" data-quick-arrow-style="elbow" data-active="${selected.arrowStyle === "elbow"}" title="Corner connector">Corner</button>
             </div>
           `
               : textual
                 ? `
-            <div class="quick-row props-quick-row quick-row-colors">
+            <div class="quick-row props-quick-row quick-row-minimal">
               <label class="quick-color-chip" title="Text color">
                 <span class="quick-color-dot" style="background:${textHex}"></span>
                 <span>Text</span>
@@ -3528,17 +3507,10 @@ export class SlideEditor {
                 <span>Fill</span>
                 <input id="quick-bg-color" type="color" value="${bgHex}" />
               </label>
-            </div>
-            <div class="quick-row props-quick-row quick-row-type">
               <div class="quick-stepper" title="Text size">
                 <button id="quick-size-down" type="button" aria-label="Smaller text">A−</button>
                 <span id="quick-size-val">${currentSize}</span>
                 <button id="quick-size-up" type="button" aria-label="Larger text">A+</button>
-              </div>
-              <div class="quick-toggles">
-                <button class="quick-toggle" id="quick-bold" type="button" data-active="${isBold}" title="Bold"><strong>B</strong></button>
-                <button class="quick-toggle" id="quick-italic" type="button" data-active="${isItalic}" title="Italic"><em>I</em></button>
-                <button class="quick-toggle" id="quick-underline" type="button" data-active="${isUnderlined}" title="Underline"><u>U</u></button>
               </div>
             </div>
           `
@@ -3753,9 +3725,9 @@ export class SlideEditor {
       }
 
       ${this.accordionHtml(
-        "colors",
-        "Colors & Background",
-        SECTION_ICONS.colors,
+        "border",
+        "Appearance & Border",
+        SECTION_ICONS.border,
         `
           ${
             textual
@@ -3779,14 +3751,6 @@ export class SlideEditor {
             <label>Visibility (${opacityPct}%)</label>
             <input id="prop-opacity" type="range" min="10" max="100" step="5" value="${opacityPct}" />
           </div>
-        `,
-      )}
-
-      ${this.accordionHtml(
-        "border",
-        "Corners, Border & Shadow",
-        SECTION_ICONS.border,
-        `
           <div class="field">
             <label>Corner rounding</label>
             <div class="preset-grid-4">
@@ -3845,9 +3809,10 @@ export class SlideEditor {
 
       ${this.accordionHtml(
         "layout",
-        "Spacing, Size & Layer Order",
+        "Arrange & Size",
         SECTION_ICONS.layout,
         `
+          <button class="btn wide" id="prop-dup" type="button">Duplicate item</button>
           <div class="field">
             <label>Order on page</label>
             <div class="preset-grid-2">

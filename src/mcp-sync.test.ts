@@ -228,3 +228,54 @@ test("deckStore and MCP tools reject path-traversal deckIds and format arrow lay
     assert.match(summary, /\[arrow\] id=arrow-1 name="Flow Arrow" @[0-9(),x ]+: arrow\(120,204 -> 380,204, style=curved, label="gRPC"\)/);
   });
 });
+
+test("open_slide_canvas and update_canvas auto-detect mode when omitted and respect explicit mode or canvasMode", async () => {
+  await withMcpClient(async (client) => {
+    // 1. Omitted mode on slide HTML -> auto-detects "slide"
+    const autoSlide = await client.callTool({
+      name: "open_slide_canvas",
+      arguments: {
+        title: "Auto Slide Deck",
+        html: '<section class="slide"><h1>Slide 1</h1></section><section class="slide"><h1>Slide 2</h1></section>',
+      },
+    });
+    assert.ok(!autoSlide.isError);
+    const autoSlideData = autoSlide.structuredContent as { deckId: string; mode: string; deck: Deck };
+    assert.equal(autoSlideData.mode, "slide");
+    assert.equal(autoSlideData.deck.mode, "slide");
+
+    // 2. Switch mode to "free" via update_canvas using canvasMode alias
+    const switchedToFree = await client.callTool({
+      name: "update_canvas",
+      arguments: {
+        deckId: autoSlideData.deckId,
+        canvasMode: "free",
+      },
+    });
+    assert.ok(!switchedToFree.isError);
+    assert.equal((switchedToFree.structuredContent as { mode: string }).mode, "free");
+
+    // 3. Omitted mode on general report HTML -> auto-detects "free"
+    const autoFree = await client.callTool({
+      name: "open_slide_canvas",
+      arguments: {
+        title: "Executive Memo",
+        html: "<article><h1>Memo Title</h1><p>Key takeaways for Q4.</p></article>",
+      },
+    });
+    assert.ok(!autoFree.isError);
+    assert.equal((autoFree.structuredContent as { mode: string }).mode, "free");
+
+    // 4. Explicit mode: "slide" on general HTML -> honors "slide"
+    const explicitSlide = await client.callTool({
+      name: "open_slide_canvas",
+      arguments: {
+        title: "Forced Slide",
+        mode: "slide",
+        html: "<article><h1>Presented as a Slide</h1></article>",
+      },
+    });
+    assert.ok(!explicitSlide.isError);
+    assert.equal((explicitSlide.structuredContent as { mode: string }).mode, "slide");
+  });
+});
