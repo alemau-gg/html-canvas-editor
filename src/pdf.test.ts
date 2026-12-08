@@ -103,7 +103,7 @@ test("htmlToPdf renders A4 portrait and A4 landscape with accurate PDF page size
 
 test("deckToPdf exports multi-slide 16:9 presentation with matching slide page dimensions", async () => {
   const deck: Deck = {
-    title: "TRUMPF MaVeriK Pitch",
+    title: "Quarterly Overview Pitch",
     width: SLIDE_WIDTH,
     height: SLIDE_HEIGHT,
     mode: "slide",
@@ -181,7 +181,7 @@ test("real Chromium flatten + deckToPdf embeds zero Type 3 fonts for inline bold
 <html>
   <head>
     <meta charset="utf-8" />
-    <title>TRUMPF Product Sheet</title>
+    <title>Product Specification Sheet</title>
     <style>
       @page { size: A4; margin: 0; }
       @font-face {
@@ -224,8 +224,8 @@ test("real Chromium flatten + deckToPdf embeds zero Type 3 fonts for inline bold
   </head>
   <body>
     <div class="sheet">
-      <h1>TruLaser 3030 fiber</h1>
-      <p>High productivity with <strong>BrightLine fiber</strong> and <strong>CoolLine</strong> cutting quality.</p>
+      <h1>Precision System 3000</h1>
+      <p>High productivity with <strong>High-Speed Optics</strong> and <strong>Active Cooling</strong> precision quality.</p>
       <ul>
         <li>Fast solid-state laser source</li>
         <li>Automated nozzle changer</li>
@@ -292,7 +292,7 @@ test("real Chromium flatten + deckToPdf embeds zero Type 3 fonts for inline bold
   assert.match(flattened.fontCss ?? "", /font-family:"BrandSans-700"/);
 
   const textLayers = flattened.slides[0]!.components.filter((c) => c.type === "text");
-  const paragraphLayer = textLayers.find((c) => (c.text ?? "").includes("BrightLine fiber"));
+  const paragraphLayer = textLayers.find((c) => (c.text ?? "").includes("High-Speed Optics"));
   assert.ok(paragraphLayer, "Expected paragraph layer with inline bold text");
   assert.match(paragraphLayer.html ?? "", /font-family:'BrandSans-700'/);
 
@@ -318,9 +318,9 @@ test("real Chromium flatten + deckToPdf embeds zero Type 3 fonts for inline bold
     assert.match(fontsOutput, /TrueType/i, `Expected embedded TrueType fonts:\n${fontsOutput}`);
 
     const pdfText = execFileSync("pdftotext", [pdfPath, "-"], { encoding: "utf8" });
-    assert.match(pdfText, /TruLaser 3030 fiber/);
-    assert.match(pdfText, /BrightLine fiber/);
-    assert.match(pdfText, /CoolLine/);
+    assert.match(pdfText, /Precision System 3000/);
+    assert.match(pdfText, /High-Speed Optics/);
+    assert.match(pdfText, /Active Cooling/);
     assert.match(pdfText, /•\s*Fast solid-state laser source/);
     assert.match(pdfText, /3\.\s*Load sheet metal blank/);
     assert.match(pdfText, /4\.\s*Start automated cutting program/);

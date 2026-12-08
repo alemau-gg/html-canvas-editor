@@ -19,7 +19,7 @@ const standalone = window.self === window.top || location.search.includes("stand
 const serverBase = (window.__CANVAS_BASE__ || (standalone ? location.origin : "")).replace(/\/$/, "");
 // autoResize measures the document at max-content, which for a 100%-height
 // grid is meaningless; the app reports its own size per display mode below.
-const app = new App({ name: "HTML slide canvas", version: "0.3.0" }, {}, { autoResize: false });
+const app = new App({ name: "HTML Canvas Editor", version: "1.0.0" }, {}, { autoResize: false });
 const appRoot = document.getElementById("app")!;
 const editor = new SlideEditor(appRoot, sampleDeck());
 
@@ -74,7 +74,7 @@ window.addEventListener("resize", applyLayout);
 applyLayout();
 
 /**
- * Light/dark. Follows the host's theme (Langdock's own setting, pushed on
+ * Light/dark. Follows the host's theme (pushed by the MCP host on
  * change), then the OS preference. Only the editor chrome changes; slides
  * keep their own colours.
  */
@@ -407,7 +407,7 @@ async function saveStandalone() {
 
 /**
  * Hosted save. Preferred path is a direct PUT to our server: the MCP route
- * goes through the host's API, and Langdock rejects tool inputs above 1 MB
+ * goes through the host's API, and some MCP hosts reject tool inputs above 1 MB
  * ("Input too large"), which any deck with inline images exceeds. The
  * save_deck tool is only the fallback when we do not know our own URL.
  * Only the id is taken from the response: the editor keeps its own state.

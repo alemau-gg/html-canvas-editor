@@ -2,7 +2,7 @@
   "name": "html-canvas-editor",
   "version": "1.0.0",
   "type": "module",
-  "description": "MCP App: Interactive HTML & slide canvas editor for Langdock",
+  "description": "MCP App: Interactive HTML & slide canvas editor",
   "scripts": {
     "dev": "concurrently --raw \"cross-env NODE_ENV=development vite build --watch\" \"tsx watch main.ts\"",
     "build": "vite build",

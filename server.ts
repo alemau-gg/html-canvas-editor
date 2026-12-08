@@ -7,7 +7,7 @@ import { McpServer, ResourceTemplate } from "@modelcontextprotocol/sdk/server/mc
 import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-// zod v4 API: `.meta({ format: "file" })` is how Langdock detects file inputs.
+// zod v4 API: `.meta({ format: "file" })` marks file attachment inputs for MCP hosts.
 import { z } from "zod/v4";
 import { deckToHtml, deckSummary, fileSlug, htmlToDeck } from "./src/html.ts";
 import { PDF_MIME, deckToPdf, htmlToPdf } from "./src/pdf.ts";
@@ -45,9 +45,9 @@ const deckSchema = z.object({
 });
 
 /**
- * Langdock file input. When a user attaches an .html or .pptx file in chat and the
- * model references it, Langdock resolves it into this object before the call
- * reaches us (docs: "File Input in MCP Tools").
+ * File attachment input. When a user attaches an .html or .pptx file in chat and
+ * the model references it, the MCP host resolves it into this object before the
+ * call reaches us.
  */
 const fileSchema = z
   .object({
@@ -368,7 +368,7 @@ async function readCanvasHtml(baseUrl: string): Promise<string> {
 
 export function createServer(baseUrl = ""): McpServer {
   const server = new McpServer(
-    { name: "langdock-slide-canvas", version: "0.3.0" },
+    { name: "html-canvas-editor", version: "1.0.0" },
     {
       instructions: [
         "Interactive HTML & Slide Canvas: a visual editor where users can click to edit text inline, drag, resize, group, and customize both unboxed pages (`mode: \"free\"`) and 16:9 presentation slide decks (`mode: \"slide\"`).",
@@ -588,7 +588,7 @@ export function createServer(baseUrl = ""): McpServer {
     },
   );
 
-  // Per-deck download resource. Langdock turns resources/read contents into
+  // Per-deck download resource. MCP hosts turn resources/read contents into
   // an attachment; the last path segment becomes the filename.
   server.registerResource(
     "deck-html",

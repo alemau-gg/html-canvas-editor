@@ -10,7 +10,7 @@ import { SLIDE_HEIGHT, SLIDE_WIDTH, emptyDeck, emptySlide } from "./types.ts";
 /**
  * Deck storage keyed by deck id.
  *
- * Langdock (and other MCP hosts) call this server statelessly and send no
+ * MCP hosts call this server statelessly and send no
  * per-conversation identity, so the only safe scope is the deck id that the
  * opening tool call mints and returns. Everything else is looked up by id;
  * there is deliberately no "current deck".
@@ -40,11 +40,10 @@ const isTestRun =
   Boolean(process.env.NODE_TEST_CONTEXT) ||
   process.execArgv.includes("--test") ||
   process.argv.includes("--test");
-const persistEnabled = process.env.DATA_DIR ? process.env.DATA_DIR !== "memory" : !isTestRun;
-const dataDir =
-  process.env.DATA_DIR && process.env.DATA_DIR !== "memory"
-    ? path.resolve(process.env.DATA_DIR)
-    : path.resolve("data");
+const rawDataDir = (process.env.DATA_DIR ?? process.env.DECK_DATA_DIR)?.trim();
+const persistenceDisabled = rawDataDir ? ["memory", "none", "off"].includes(rawDataDir.toLowerCase()) : false;
+const persistEnabled = rawDataDir ? !persistenceDisabled : !isTestRun;
+const dataDir = rawDataDir && !persistenceDisabled ? path.resolve(rawDataDir) : path.resolve("data");
 const ID_PATTERN = /^[a-z0-9_-]{8,64}$/i;
 
 export function isValidDeckId(id: string | undefined): id is string {
