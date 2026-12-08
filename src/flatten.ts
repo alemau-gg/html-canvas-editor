@@ -1098,6 +1098,8 @@ function isFullSlideCandidate(el: Element): boolean {
 }
 
 function hasExplicitSlides(scope: ParentNode & { children: HTMLCollection }): boolean {
+  if (scope.querySelector('main.deck[data-mode="free"], [data-mode="free"]')) return false;
+  if (scope.querySelector('main.deck[data-mode="slide"], [data-mode="slide"]')) return true;
   const matches = [...scope.querySelectorAll(SLIDE_SELECTOR)].filter(
     (el) => !el.matches(CHROME_SELECTOR) && !el.closest(CHROME_SELECTOR) && !el.closest(THUMB_ANCESTOR),
   );

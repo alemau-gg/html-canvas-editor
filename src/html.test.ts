@@ -409,3 +409,25 @@ test("round-trips table cell components with grp-table groupId", () => {
   assert.equal(restoredCells[0]!.text, "Metric");
   assert.equal(restoredCells[3]!.text, "$1.2M");
 });
+
+test("auto-detects slide vs free mode from HTML markup and respects explicit data-mode", () => {
+  const singleSlide = htmlToDeck(`
+    <section style="width:1920px;height:1080px;background:#0f172a">
+      <h1>Pitch Deck Title</h1>
+    </section>
+  `);
+  assert.equal(singleSlide.mode, "slide");
+
+  const pageSizeSlide = htmlToDeck(`
+    <style>@page { size: 1920px 1080px; }</style>
+    <div><h1>Widescreen Deck</h1></div>
+  `);
+  assert.equal(pageSizeSlide.mode, "slide");
+
+  const forcedFree = htmlToDeck(`
+    <main class="deck" data-mode="free">
+      <div class="slide"><h1>Forced Free View</h1></div>
+    </main>
+  `);
+  assert.equal(forcedFree.mode, "free");
+});

@@ -137,8 +137,7 @@ textarea:focus-visible {
   display: flex;
   align-items: center;
   gap: 6px;
-  min-width: 0;
-  flex: 1 1 0;
+  flex: 0 0 auto;
   overflow: visible;
 }
 
@@ -194,7 +193,8 @@ textarea:focus-visible {
 .topbar-actions {
   align-items: center;
   justify-content: flex-end;
-  flex-shrink: 0;
+  flex: 0 0 auto;
+  min-width: 0;
 }
 
 /* Buttons: compact, 8px radius, Langdock secondary/primary/ghost */
@@ -341,7 +341,8 @@ button.btn.sm-insert.active {
   position: absolute;
   top: calc(100% + 6px);
   right: 0;
-  min-width: 210px;
+  min-width: 200px;
+  max-width: calc(100vw - 16px);
   padding: 6px;
   border: 1px solid var(--line-strong);
   border-radius: 10px;
@@ -739,13 +740,13 @@ button.btn.play:disabled {
   display: none;
 }
 
-#app[data-narrow="1"]:not([data-mode="inline"]) #present-btn,
-#app[data-narrow="1"]:not([data-mode="inline"]) #play-btn {
+#app[data-narrow="1"] #present-btn,
+#app[data-narrow="1"] #play-btn {
   width: 30px;
   padding: 0;
 }
-#app[data-narrow="1"]:not([data-mode="inline"]) #present-btn span,
-#app[data-narrow="1"]:not([data-mode="inline"]) #play-btn span {
+#app[data-narrow="1"] #present-btn span,
+#app[data-narrow="1"] #play-btn span {
   display: none;
 }
 
@@ -1915,6 +1916,7 @@ button.btn:disabled {
   left: 0;
   z-index: 90;
   width: 296px;
+  max-width: calc(100vw - 16px);
   padding: 10px;
   border-radius: 12px;
   background: var(--panel);
@@ -2177,4 +2179,135 @@ button.btn:disabled {
   border: 1px solid var(--line);
   border-radius: 999px;
   padding: 2px 8px;
+}
+
+
+/* Bare-minimum quick row inside the top Style card */
+.quick-row-minimal {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+  gap: 5px;
+  width: 100%;
+  align-items: center;
+}
+
+.quick-row-minimal .quick-stepper {
+  grid-template-columns: 24px minmax(26px, auto) 24px;
+  flex: 0 0 auto;
+}
+
+.quick-row-minimal .quick-stepper span {
+  padding: 0 2px;
+  font-size: 11px;
+}
+
+.quick-row-arrow-minimal {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 5px;
+  width: 100%;
+  align-items: center;
+}
+
+.quick-row-arrow-minimal .quick-toggles {
+  display: inline-flex;
+  gap: 2px;
+}
+
+.quick-row-arrow-minimal .quick-pill-btn {
+  padding: 0 6px;
+  font-size: 11px;
+  height: 28px;
+}
+
+/* ============================================================================
+ * Progressive Topbar Compaction for Narrow / Side-Panel Viewports (FDE-5095)
+ * Ensures .topbar-left and .topbar-actions never collide or overlap at any width
+ * ============================================================================ */
+@media (max-width: 680px) {
+  .topbar {
+    padding: 0 8px;
+    gap: 4px;
+  }
+  .topbar-left {
+    gap: 4px;
+  }
+  .topbar-actions {
+    gap: 3px;
+  }
+  #present-btn,
+  #play-btn,
+  #layers-toggle-btn {
+    width: 28px;
+    padding: 0;
+  }
+  #present-btn span,
+  #play-btn span,
+  #layers-toggle-btn span {
+    display: none;
+  }
+}
+
+@media (max-width: 540px) {
+  #inspector-toggle-btn {
+    width: 28px;
+    padding: 0;
+  }
+  #inspector-toggle-btn span {
+    display: none;
+  }
+  #add-menu-btn .chevron {
+    display: none;
+  }
+  #add-menu-btn {
+    padding: 0 8px;
+  }
+  .zoom-controls button.btn.icon {
+    width: 24px;
+    height: 26px;
+  }
+  .zoom-controls #fit-btn {
+    min-width: 38px;
+    height: 26px;
+    padding: 0 4px;
+    font-size: 11px;
+  }
+}
+
+@media (max-width: 440px) {
+  #zoom-out-btn,
+  #zoom-in-btn {
+    display: none;
+  }
+  .topbar button.btn,
+  .topbar summary.btn {
+    height: 26px;
+    padding: 0 7px;
+    font-size: 11.5px;
+  }
+  .topbar button.btn.icon,
+  .topbar button.btn.topbar-panel-btn,
+  #app[data-narrow="1"] #present-btn,
+  #app[data-narrow="1"] #play-btn,
+  #present-btn,
+  #play-btn,
+  #layers-toggle-btn,
+  #inspector-toggle-btn {
+    width: 26px;
+    height: 26px;
+    padding: 0;
+  }
+  #export-menu > summary .chevron {
+    display: none;
+  }
+}
+
+@media (max-width: 380px) {
+  #add-menu-btn span {
+    display: none;
+  }
+  #add-menu-btn {
+    width: 26px;
+    padding: 0;
+  }
 }

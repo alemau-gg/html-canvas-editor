@@ -590,10 +590,14 @@ function sectionLooksLikeSlide(sectionMarkup: string): boolean {
 }
 
 export function isSlideDeckMarkup(html: string): boolean {
+  const explicitMode = html.match(/<(?:main|body|html)\b[^>]*\bdata-mode\s*=\s*["'](slide|free)["']/i)?.[1]?.toLowerCase();
+  if (explicitMode === "free") return false;
+  if (explicitMode === "slide") return true;
   if (/\bdata-slide\b/i.test(html)) return true;
   if (/class\s*=\s*["'][^"']*\bslide\b[^"']*["']/i.test(html)) return true;
+  if (/@page\s*\{[^}]*size\s*:\s*(?:1920px\s+1080px|1280px\s+720px|16in\s+9in|landscape)/i.test(html)) return true;
   const sections = [...html.matchAll(/<section\b[^>]*>[\s\S]*?<\/section>/gi)].map((m) => m[0]);
-  if (sections.length > 1 && sections.every(sectionLooksLikeSlide)) return true;
+  if (sections.length >= 1 && sections.every(sectionLooksLikeSlide)) return true;
   return false;
 }
 
