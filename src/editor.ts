@@ -1999,6 +1999,16 @@ export class SlideEditor {
       this.status = "Importing file…";
       this.renderStatus();
       const bytes = new Uint8Array(await file.arrayBuffer());
+      const isPdfMagic =
+        bytes.length >= 5 &&
+        bytes[0] === 0x25 &&
+        bytes[1] === 0x50 &&
+        bytes[2] === 0x44 &&
+        bytes[3] === 0x46 &&
+        bytes[4] === 0x2d;
+      if (isPdfMagic || /\.pdf$/i.test(file.name) || file.type === "application/pdf") {
+        throw new Error("PDF files cannot be imported into the canvas. Import an .html or .pptx file; export to PDF from Export > Download PDF.");
+      }
       if (isPptx(bytes, file.name, file.type)) {
         const imported = await pptxToDeck(bytes, file.name.replace(/\.pptx$/i, "") || "Imported presentation");
         imported.id = this.deck.id;
@@ -4796,6 +4806,8 @@ const PAGE_SIZE_PRESETS = [
   { id: "standard", label: "Standard", width: 1440, height: 1080 },
   { id: "square", label: "Square", width: 1080, height: 1080 },
   { id: "vertical", label: "Vertical page", width: 1080, height: 1440 },
+  { id: "a4-portrait", label: "A4 Portrait", width: 794, height: 1123 },
+  { id: "a4-landscape", label: "A4 Landscape", width: 1123, height: 794 },
 ] as const;
 
 const FONT_OPTIONS = [

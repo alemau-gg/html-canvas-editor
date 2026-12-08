@@ -73,3 +73,85 @@ test("prepareDeckFonts remaps subsetted custom fonts on the deck", () => {
   prepareDeckFonts(deck);
   assert.equal(deck.slides[0]?.components[0]?.fontFamily, '"BrandSans-500", Arial, sans-serif');
 });
+
+import { rewriteInlineHtmlFonts } from "./flatten.ts";
+
+test("isolateFontFacesByWeight maps keyword weights and preserves variable font ranges", () => {
+  const css = [
+    "@font-face{font-family:CorpSans;src:url(a);font-weight:normal;font-style:normal}",
+    "@font-face{font-family:CorpSans;src:url(b);font-weight:bold;font-style:normal}",
+    "@font-face{font-family:VarSans;src:url(c);font-weight:100 900;font-style:normal}",
+  ].join("\n");
+  const out = isolateFontFacesByWeight(css);
+  assert.match(out, /font-family:"CorpSans-400"/);
+  assert.match(out, /font-family:"CorpSans-700"/);
+  assert.match(out, /font-family:VarSans;/);
+  assert.equal(out.includes("VarSans-"), false);
+  assert.equal(isolateFontFacesByWeight(out), out);
+});
+
+test("rewriteInlineHtmlFonts maps inline bold/weight runs to isolated weight-specific faces idempotently", () => {
+  const available = new Map<string, Set<number>>([
+    ["BrandSans", new Set([400, 700])],
+    ["SemiOnly", new Set([400, 600])],
+  ]);
+  const variableFamilies = new Set(["varsans"]);
+
+  const input = 'Regular <strong>Bold</strong> and <b>B</b> and <span style="color:#111;font-weight:700">SpanBold</span>';
+  const once = rewriteInlineHtmlFonts(input, '"BrandSans-400", Arial, sans-serif', 400, available, variableFamilies);
+  assert.match(once, /<strong style="font-family:'BrandSans-700', Arial, sans-serif">Bold<\/strong>/);
+  assert.match(once, /<b style="font-family:'BrandSans-700', Arial, sans-serif">B<\/b>/);
+  assert.match(once, /<span style="color:#111;font-weight:700;font-family:'BrandSans-700', Arial, sans-serif">SpanBold<\/span>/);
+  // Idempotent on second call
+  const twice = rewriteInlineHtmlFonts(once, '"BrandSans-400", Arial, sans-serif', 400, available, variableFamilies);
+  assert.equal(twice, once);
+
+  // Closest same-band weight when 700 is absent (uses 600)
+  const semi = rewriteInlineHtmlFonts("Text <strong>Semi</strong>", '"SemiOnly-400", sans-serif', 400, available, variableFamilies);
+  assert.match(semi, /font-family:'SemiOnly-600', sans-serif/);
+
+  // Variable families are untouched
+  const varOut = rewriteInlineHtmlFonts("Text <strong>Var</strong>", "VarSans, sans-serif", 400, available, variableFamilies);
+  assert.equal(varOut, "Text <strong>Var</strong>");
+});
+
+test("prepareDeckFonts rewrites both component fontFamily and inline strong html", () => {
+  const deck: Deck = {
+    title: "Inline Bold Test",
+    width: SLIDE_WIDTH,
+    height: SLIDE_HEIGHT,
+    source: "user",
+    updatedAt: new Date().toISOString(),
+    fontCss: [
+      "@font-face{font-family:BrandSans;src:url(reg);font-weight:400;font-style:normal}",
+      "@font-face{font-family:BrandSans;src:url(bold);font-weight:700;font-style:normal}",
+    ].join("\n"),
+    slides: [
+      {
+        id: "s1",
+        name: "Slide 1",
+        background: "#fff",
+        components: [
+          {
+            id: "t1",
+            type: "text",
+            name: "Body",
+            x: 20,
+            y: 20,
+            width: 400,
+            height: 40,
+            opacity: 1,
+            text: "Normal Bold",
+            html: "Normal <strong>Bold</strong>",
+            fontWeight: 400,
+            fontFamily: "BrandSans, Arial, sans-serif",
+          },
+        ],
+      },
+    ],
+  };
+
+  prepareDeckFonts(deck);
+  assert.equal(deck.slides[0]?.components[0]?.fontFamily, '"BrandSans-400", Arial, sans-serif');
+  assert.match(deck.slides[0]?.components[0]?.html ?? "", /font-family:'BrandSans-700', Arial, sans-serif/);
+});
