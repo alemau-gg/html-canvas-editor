@@ -127,6 +127,7 @@ export class SlideEditor {
   wheelPans = true;
   private pendingImageId: string | null = null;
   private flattening = false;
+  private flattenGen = 0;
   /** Manual double-click tracking: re-rendering the slide between clicks
    *  swaps DOM nodes, so the browser's own dblclick never fires. */
   private lastClick: { id: string; at: number } | null = null;
@@ -222,27 +223,38 @@ export class SlideEditor {
   }
 
   private async flattenImported() {
+    this.flattenGen += 1;
     if (this.flattening || !needsFlatten(this.deck)) return;
     this.flattening = true;
     try {
-      const source = this.deck.rawHtml;
-      const flattened = source
-        ? await flattenHtmlDocument(source)
-        : await flattenHtmlDocument(deckToHtml(this.deck));
-      flattened.title = this.deck.title || flattened.title;
-      flattened.id = this.deck.id;
-      if (this.deck.mode) flattened.mode = this.deck.mode;
-      if (this.deck.revision !== undefined) flattened.revision = this.deck.revision;
-      this.deck = flattened;
-      this.committed = snapshot(flattened);
-      this.history = [];
-      this.future = [];
-      this.status = "Imported slide is editable";
-      this.render();
-      this.onChange?.(this.committed);
-    } catch (error) {
-      this.status = error instanceof Error ? error.message : "Import failed";
-      this.renderStatus();
+      while (needsFlatten(this.deck)) {
+        const currentGen = this.flattenGen;
+        const targetDeck = snapshot(this.deck);
+        const source = targetDeck.rawHtml;
+        let flattened: Deck;
+        try {
+          flattened = source
+            ? await flattenHtmlDocument(source)
+            : await flattenHtmlDocument(deckToHtml(targetDeck));
+        } catch (error) {
+          if (this.flattenGen !== currentGen) continue;
+          this.status = error instanceof Error ? error.message : "Import failed";
+          this.renderStatus();
+          break;
+        }
+        if (this.flattenGen !== currentGen) continue;
+        flattened.title = targetDeck.title || flattened.title;
+        flattened.id = targetDeck.id;
+        if (targetDeck.mode) flattened.mode = targetDeck.mode;
+        if (targetDeck.revision !== undefined) flattened.revision = targetDeck.revision;
+        this.deck = flattened;
+        this.committed = snapshot(flattened);
+        this.history = [];
+        this.future = [];
+        this.status = "Imported slide is editable";
+        this.render();
+        this.onChange?.(this.committed);
+      }
     } finally {
       this.flattening = false;
     }
