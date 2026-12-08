@@ -10,13 +10,18 @@ import { deckToHtml, fileSlug } from "./src/html.ts";
 import { PDF_MIME, closePdfBrowser, deckToPdf, htmlToPdf } from "./src/pdf.ts";
 import { PPTX_MIME, deckToPptx } from "./src/pptx.ts";
 import { deckStore, isValidDeckId } from "./src/store.ts";
-import { createServer } from "./server.ts";
+import { createServer, readCanvasHtml } from "./server.ts";
 
 const rootDir = path.dirname(fileURLToPath(import.meta.url));
 const port = Number(process.env.PORT ?? 8788);
 
-function sendCanvas(_req: Request, res: Response) {
-  res.sendFile(path.join(rootDir, "dist", "mcp-app.html"));
+async function sendCanvas(req: Request, res: Response) {
+  try {
+    const html = await readCanvasHtml(publicBaseUrl(req));
+    res.type("html").send(html);
+  } catch {
+    res.sendFile(path.join(rootDir, "dist", "mcp-app.html"));
+  }
 }
 
 function publicBaseUrl(req: Request): string {

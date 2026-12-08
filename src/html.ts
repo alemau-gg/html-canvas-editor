@@ -1,4 +1,10 @@
 import { cssColorValue, parseBorder, resolveComponentBorder } from "./color.ts";
+import {
+  ensureDeckFontImports,
+  getCustomFontUrls,
+  isAllowedFontUrl,
+  normalizeFontCssOrder,
+} from "./fonts.ts";
 import type { ArrowDash, ArrowHeads, ArrowStyle, Deck, Slide, SlideComponent, TextAlign } from "./types.ts";
 import {
   SLIDE_HEIGHT,
@@ -368,8 +374,9 @@ setTimeout(function(){if(hint)hint.remove()},8000);
 </script>`;
 
 export function deckToHtml(deck: Deck): string {
+  const effectiveFontCss = ensureDeckFontImports(deck);
   // No id: an exported file re-imported elsewhere must get its own deck.
-  const payload = JSON.stringify({ ...deck, id: undefined, rawHtml: undefined });
+  const payload = JSON.stringify({ ...deck, id: undefined, rawHtml: undefined, fontCss: effectiveFontCss });
   const animations = animationCss(deck);
   const pageCss = printPageCss(deck);
   // Fillable decks get a stamp (typed text is remembered per export) and a way to save a filled-in copy.
@@ -383,7 +390,7 @@ export function deckToHtml(deck: Deck): string {
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
-${deck.fontCss ? `  <style>\n${deck.fontCss.replace(/<\/style/gi, "")}\n  </style>\n` : ""}  <style>${PRESENTATION_CSS}${pageCss}${animations}
+${effectiveFontCss ? `  <style>\n${effectiveFontCss.replace(/<\/style/gi, "")}\n  </style>\n` : ""}  <style>${PRESENTATION_CSS}${pageCss}${animations}
   </style>
 </head>
 <body>
@@ -751,12 +758,22 @@ export function detectDeclaredPageSize(html: string): { width: number; height?: 
 
 export function extractFontCssFromHtml(html: string): string | undefined {
   const chunks: string[] = [];
+  for (const customUrl of getCustomFontUrls()) {
+    chunks.push(`@import url("${customUrl}");`);
+  }
   for (const linkMatch of html.matchAll(/<link\b[^>]*>/gi)) {
     const tag = linkMatch[0];
     const rel = attr(tag, "rel").toLowerCase();
     const href = unescapeHtml(attr(tag, "href")).trim();
-    if (rel === "stylesheet" && href && /fonts\.googleapis\.com|fonts\.bunny\.net|use\.typekit\.net|fontshare\.com/i.test(href)) {
-      chunks.push(`@import url("${href.replace(/["\\\n\r]/g, "")}");`);
+    if (
+      rel.split(/\s+/).includes("stylesheet") &&
+      href &&
+      (isAllowedFontUrl(href) || /font/i.test(href))
+    ) {
+      const cleanedHref = href.replace(/["\\\n\r]/g, "");
+      if (isAllowedFontUrl(cleanedHref)) {
+        chunks.push(`@import url("${cleanedHref}");`);
+      }
     }
   }
   for (const styleMatch of html.matchAll(/<style\b[^>]*>([\s\S]*?)<\/style>/gi)) {
@@ -768,7 +785,7 @@ export function extractFontCssFromHtml(html: string): string | undefined {
       chunks.push(face[0].trim());
     }
   }
-  return chunks.length ? chunks.join("\n") : undefined;
+  return normalizeFontCssOrder(chunks.join("\n"));
 }
 
 interface HtmlNode {
@@ -2329,6 +2346,7 @@ export function htmlToDeck(html: string): Deck {
   const first = deck.slides[0];
   if (first?.width) deck.width = first.width;
   if (first?.height) deck.height = first.height;
+  ensureDeckFontImports(deck);
   return deck;
 }
 

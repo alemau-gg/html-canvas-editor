@@ -91,6 +91,8 @@ The server starts on `http://localhost:8788`:
 | `MCP_AUTH_TOKEN` | No | Optional Bearer token; when set, `/mcp` requires `Authorization: Bearer <MCP_AUTH_TOKEN>` |
 | `DATA_DIR` | No | Directory for persisted deck JSON snapshots (default: `./data`; set to `memory`, `none`, or `off` for in-memory only; `DECK_DATA_DIR` is also accepted as an alias) |
 | `CHROMIUM_PATH` | No | Path to a Chromium/Chrome executable used for headless PDF export (auto-detected from common system paths if omitted) |
+| `CUSTOM_FONT_URLS` | No | Comma-separated stylesheet URLs (e.g. Adobe Fonts/Typekit, Fontshare, or corporate CDN CSS URLs) automatically loaded in the editor, preserved in exported HTML/PDFs, and added to the MCP App CSP `resourceDomains` |
+| `EXTRA_FONT_HOSTS` | No | Comma-separated additional hostnames permitted by the font sanitizer and MCP App CSP `resourceDomains` when importing HTML documents with external webfonts |
 
 ---
 
@@ -175,6 +177,25 @@ Adapts automatically to the MCP host's display mode (`data-mode` on `#app`):
   }
 }
 ```
+
+---
+
+## Typography & Bring-Your-Own Fonts
+
+### Out-of-the-Box Open-Source Fonts
+The editor preloads a curated library of 15 open-source and system fonts grouped by style in the **Style → Text & Font** menu:
+- **Sans-Serif**: Modern Sans (`Inter`), Geometric Sans (`Plus Jakarta Sans`), Friendly Sans (`DM Sans`), Tech Display (`Space Grotesk`), Classic Neo-Grotesque (`Roboto`), Humanist Sans (`Open Sans`), Bold Geometric (`Montserrat`)
+- **Serif & Editorial**: Editorial Display (`Playfair Display`), Contemporary Serif (`Lora`), Readable Serif (`Merriweather`), Classic Serif (`Georgia`)
+- **Monospace**: Code & Data (`JetBrains Mono`), Technical Mono (`Fira Code`)
+- **System**: System Default (`-apple-system / Segoe UI`), Standard Sans (`Arial`)
+
+Whenever a document uses any curated or popular Google Font, exported HTML and PDF files automatically include the corresponding `@import` rule so typography stays crisp everywhere.
+
+### Document Fonts & Customer-Deployed Fonts
+- **Automatic Document Font Discovery**: Any custom `@font-face` or `font-family` present in an imported HTML or PowerPoint document is automatically surfaced under **In this document** at the top of the **Font** selector so you can apply your document's brand font to any text element.
+- **Bring Your Own Fonts When Deploying**: Set `CUSTOM_FONT_URLS` (comma-separated CSS stylesheet URLs) and/or `EXTRA_FONT_HOSTS` (comma-separated hostnames) on your container or server environment. The server automatically:
+  1. Adds those origins to the MCP App UI Content-Security-Policy (`_meta.ui.csp.resourceDomains`) so the sandboxed iframe allows loading them.
+  2. Preloads the stylesheets in the visual editor and injects `@import` rules into exported HTML and headless Chromium PDF renders.
 
 ---
 

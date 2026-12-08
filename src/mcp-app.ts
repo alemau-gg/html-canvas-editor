@@ -1,5 +1,6 @@
 import { App } from "@modelcontextprotocol/ext-apps";
 import { SlideEditor } from "./editor.ts";
+import { getCustomFontUrls } from "./fonts.ts";
 import { deckSummary, fileSlug } from "./html.ts";
 import { sampleDeck } from "./sample.ts";
 import type { Deck } from "./types.ts";
@@ -20,6 +21,15 @@ const serverBase = (window.__CANVAS_BASE__ || (standalone ? location.origin : ""
 // autoResize measures the document at max-content, which for a 100%-height
 // grid is meaningless; the app reports its own size per display mode below.
 const app = new App({ name: "HTML Canvas Editor", version: "1.0.0" }, {}, { autoResize: false });
+for (const fontUrl of getCustomFontUrls()) {
+  if (!document.querySelector(`link[href="${CSS.escape(fontUrl)}"]`)) {
+    const link = document.createElement("link");
+    link.rel = "stylesheet";
+    link.href = fontUrl;
+    document.head.append(link);
+  }
+}
+
 const appRoot = document.getElementById("app")!;
 const editor = new SlideEditor(appRoot, sampleDeck());
 
