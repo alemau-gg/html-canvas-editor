@@ -26,8 +26,8 @@ import puppeteer from "puppeteer-core";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, "..");
-const FIXTURES_DIR = path.join(ROOT_DIR, "tests", "fixtures");
-const OUT_DIR = "/tmp/html-canvas-benchmark";
+const FIXTURES_DIR = process.env.FIXTURES_DIR || path.join(ROOT_DIR, "tests", "fixtures");
+const OUT_DIR = process.env.OUT_DIR || "/tmp/html-canvas-benchmark";
 const CHROME_PATH =
   process.env.CHROME_PATH ||
   process.env.PUPPETEER_EXECUTABLE_PATH ||
@@ -287,8 +287,8 @@ function startHostHarnessServer(mcpUrl) {
 <body>
   <iframe id="mcp-app-frame" sandbox="allow-scripts" src="/sandbox-app/${encodeURIComponent(runId)}"></iframe>
   <script>
-    const TOOL_ARGS = ${JSON.stringify(run.toolArgs)};
-    const TOOL_RESULT = ${JSON.stringify(run.toolResult)};
+    const TOOL_ARGS = ${JSON.stringify(run.toolArgs).replace(/</g, "\\u003c")};
+    const TOOL_RESULT = ${JSON.stringify(run.toolResult).replace(/</g, "\\u003c")};
     const frame = document.getElementById("mcp-app-frame");
     window.__HOST_EVENTS__ = [];
 

@@ -14,6 +14,7 @@ import {
   describeFormControl,
   isInsideClosedDetails,
 } from "./flatten-controls.ts";
+import { computeClipInsetCss, type ClipBounds } from "./flatten.ts";
 
 // ── Minimal mock DOM builder for unit-testing browser helpers in Node ────────
 
@@ -586,4 +587,62 @@ test("computeHangingListMarker positions bullets and ordered markers strictly le
   });
   assert.equal(fallback.top, 204);
   assert.ok(fallback.left + fallback.width < 108);
+});
+
+// ── Tests: computeClipInsetCss (rounded overflow:hidden clipping) ────────────
+
+test("computeClipInsetCss preserves rounded container corners when clipping overflowing children", () => {
+  const heroClip: ClipBounds = {
+    left: 40,
+    top: 20,
+    right: 940,
+    bottom: 280,
+    width: 900,
+    height: 260,
+    radii: [18, 18, 18, 18],
+  };
+
+  // Top-right radial blob overflowing past hero top and right edges
+  const blobClip = computeClipInsetCss(
+    { left: 680, top: -60, right: 1020, bottom: 200 },
+    heroClip,
+    1,
+    1,
+  );
+  assert.equal(blobClip, "inset(80px 80px 0px 0px round 0px 18px 0px 0px)");
+
+  // Full-bleed child matching container bounds still gets rounded corner clipping
+  const fullBleed = computeClipInsetCss(
+    { left: 40, top: 20, right: 940, bottom: 280 },
+    heroClip,
+    1,
+    1,
+  );
+  assert.equal(fullBleed, "inset(0px 0px 0px 0px round 18px 18px 18px 18px)");
+
+  // Interior child clear of all corners and edges needs no clip-path
+  const interior = computeClipInsetCss(
+    { left: 72, top: 52, right: 908, bottom: 248 },
+    heroClip,
+    1,
+    1,
+  );
+  assert.equal(interior, undefined);
+
+  // Straight-edge overflow:hidden without border-radius omits the round clause
+  const straightClip: ClipBounds = {
+    left: 0,
+    top: 0,
+    right: 500,
+    bottom: 200,
+    width: 500,
+    height: 200,
+  };
+  const straightOverflow = computeClipInsetCss(
+    { left: -20, top: 10, right: 540, bottom: 190 },
+    straightClip,
+    0.5,
+    0.5,
+  );
+  assert.equal(straightOverflow, "inset(0px 20px 0px 10px)");
 });

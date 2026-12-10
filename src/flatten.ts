@@ -600,18 +600,64 @@ function extractRotationDeg(transformStr: string): number | undefined {
   return Math.abs(deg) >= 0.25 ? deg : undefined;
 }
 
-function intersectRects(a: DOMRect | null, b: DOMRect): DOMRect {
+export interface ClipBounds {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+  width: number;
+  height: number;
+  /** Inner corner radii [tl, tr, br, bl] in layout px from overflow:hidden + border-radius. */
+  radii?: [number, number, number, number];
+}
+
+function intersectClipBounds(a: ClipBounds | null, b: ClipBounds): ClipBounds {
   if (!a) return b;
   const left = Math.max(a.left, b.left);
   const top = Math.max(a.top, b.top);
   const right = Math.max(left, Math.min(a.right, b.right));
   const bottom = Math.max(top, Math.min(a.bottom, b.bottom));
-  return new DOMRect(left, top, right - left, bottom - top);
+  const cornerRadius = (
+    idx: 0 | 1 | 2 | 3,
+    matchAX: boolean,
+    matchAY: boolean,
+    matchBX: boolean,
+    matchBY: boolean,
+  ): number => {
+    const ra = matchAX && matchAY ? (a.radii?.[idx] ?? 0) : 0;
+    const rb = matchBX && matchBY ? (b.radii?.[idx] ?? 0) : 0;
+    return Math.max(ra, rb);
+  };
+  const eps = 0.5;
+  const aL = Math.abs(left - a.left) <= eps;
+  const aT = Math.abs(top - a.top) <= eps;
+  const aR = Math.abs(right - a.right) <= eps;
+  const aB = Math.abs(bottom - a.bottom) <= eps;
+  const bL = Math.abs(left - b.left) <= eps;
+  const bT = Math.abs(top - b.top) <= eps;
+  const bR = Math.abs(right - b.right) <= eps;
+  const bB = Math.abs(bottom - b.bottom) <= eps;
+  const radii: [number, number, number, number] = [
+    cornerRadius(0, aL, aT, bL, bT),
+    cornerRadius(1, aR, aT, bR, bT),
+    cornerRadius(2, aR, aB, bR, bB),
+    cornerRadius(3, aL, aB, bL, bB),
+  ];
+  const hasRadii = radii.some((r) => r > 0.5);
+  return {
+    left,
+    top,
+    right,
+    bottom,
+    width: right - left,
+    height: bottom - top,
+    radii: hasRadii ? radii : undefined,
+  };
 }
 
-function computeClipInsetCss(
-  rect: DOMRect,
-  clipRect: DOMRect | null,
+export function computeClipInsetCss(
+  rect: Pick<DOMRect, "left" | "top" | "right" | "bottom">,
+  clipRect: ClipBounds | null,
   scaleX: number,
   scaleY: number,
 ): string | undefined {
@@ -621,7 +667,34 @@ function computeClipInsetCss(
   const right = Math.max(0, round2((rect.right - clipRect.right) * scaleX));
   const bottom = Math.max(0, round2((rect.bottom - clipRect.bottom) * scaleY));
   const left = Math.max(0, round2((clipRect.left - rect.left) * scaleX));
-  if (top <= 0.5 && right <= 0.5 && bottom <= 0.5 && left <= 0.5) return undefined;
+  const hasInset = top > 0.5 || right > 0.5 || bottom > 0.5 || left > 0.5;
+
+  let effRadii: [number, number, number, number] | null = null;
+  if (clipRect.radii) {
+    const [rtl, rtr, rbr, rbl] = clipRect.radii;
+    const scaleR = Math.min(scaleX, scaleY);
+    const cornerEff = (r: number, dx: number, dy: number): number => {
+      if (r <= 0.5 || dx >= r || dy >= r) return 0;
+      const eff = Math.max(0, r - Math.max(dx, dy)) * scaleR;
+      return eff > 0.5 ? round2(eff) : 0;
+    };
+    const dxL = Math.max(0, rect.left - clipRect.left);
+    const dxR = Math.max(0, clipRect.right - rect.right);
+    const dyT = Math.max(0, rect.top - clipRect.top);
+    const dyB = Math.max(0, clipRect.bottom - rect.bottom);
+    const c: [number, number, number, number] = [
+      cornerEff(rtl, dxL, dyT),
+      cornerEff(rtr, dxR, dyT),
+      cornerEff(rbr, dxR, dyB),
+      cornerEff(rbl, dxL, dyB),
+    ];
+    if (c.some((v) => v > 0.5)) effRadii = c;
+  }
+
+  if (!hasInset && !effRadii) return undefined;
+  if (effRadii) {
+    return `inset(${top}px ${right}px ${bottom}px ${left}px round ${effRadii[0]}px ${effRadii[1]}px ${effRadii[2]}px ${effRadii[3]}px)`;
+  }
   return `inset(${top}px ${right}px ${bottom}px ${left}px)`;
 }
 
@@ -1661,7 +1734,7 @@ function flattenSlideEl(
     inheritedOpacity: number,
     inheritedGroupId?: string,
     inheritedBg: string = slide.background,
-    clipRect: DOMRect | null = null,
+    clipRect: ClipBounds | null = null,
   ) => {
     if (el !== root && isInsideClosedDetails(el)) return;
     const style = computedStyleOf(el);
@@ -2439,6 +2512,40 @@ function flattenSlideEl(
           clipInset,
         });
       }
+      if (
+        !smallBgIconRect &&
+        !hasUrlBgLayer &&
+        (style.appearance || "").toLowerCase() !== "none" &&
+        !sel.multiple &&
+        sel.size <= 1 &&
+        rect.width >= 48 &&
+        rect.height >= 16
+      ) {
+        const chevColor = cssColorValue(style.color) || "#475569";
+        const chevSize = Math.max(10, Math.min(14, Math.round(rect.height * 0.34)));
+        const chevPadR = Math.max(8, Math.min(14, (Number.parseFloat(style.paddingRight) || 10)));
+        const chevRect = new DOMRect(
+          rect.right - (Number.parseFloat(style.borderRightWidth) || 0) - chevPadR - chevSize,
+          rect.top + (rect.height - chevSize) / 2,
+          chevSize,
+          chevSize,
+        );
+        const chevBox = mapRect(chevRect, rootRect, scaleX, scaleY);
+        const chevSvg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12"><path d="M2.5 4.25L6 7.75L9.5 4.25" fill="none" stroke="${chevColor}" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+        add({
+          id: uid("image"),
+          type: "image",
+          name: "Dropdown arrow",
+          x: round(chevBox.x),
+          y: round(chevBox.y),
+          width: Math.max(8, round(chevBox.width)),
+          height: Math.max(8, round(chevBox.height)),
+          opacity: round(opacity * 0.8),
+          src: `data:image/svg+xml;charset=utf-8,${encodeURIComponent(chevSvg)}`,
+          objectFit: "contain",
+          clipInset,
+        });
+      }
       return;
     }
 
@@ -2519,29 +2626,61 @@ function flattenSlideEl(
     );
     emitPseudoElement(el, "::before", rect, style, opacity, skipBeforeForMarker, nextInheritedBg);
 
-    if (allChildrenInline) {
-      emitTextRun(el, [...el.childNodes], style, rect, opacity, false, listMarker ?? undefined);
-      emitPseudoElement(el, "::after", rect, style, opacity, false, nextInheritedBg);
-      return;
-    }
+    const rawListAlign = (style.textAlign || "").toLowerCase();
+    const isOutsideHangingMarker = Boolean(
+      listMarker &&
+        tagUpper !== "SUMMARY" &&
+        (style.listStylePosition || "").toLowerCase() !== "inside" &&
+        rawListAlign !== "center" &&
+        rawListAlign !== "-webkit-center" &&
+        rawListAlign !== "right" &&
+        rawListAlign !== "-webkit-right" &&
+        rawListAlign !== "end",
+    );
 
-    if (listMarker) {
+    const emitHangingListMarker = (targetNodes?: Node[]): boolean => {
+      if (!listMarker) return false;
+      const firstTextSample = (el.textContent || "").trimStart();
+      if (firstTextSample && EXISTING_LIST_MARKER_RE.test(firstTextSample)) return false;
       const rawFontSize = Number.parseFloat(style.fontSize) || 16;
       const markerFontSize = Math.max(8, round1(rawFontSize * scale));
+      const sampleNodes = targetNodes
+        ? targetNodes.filter((n) => !isElementNode(n) || !isSkippedChild(n))
+        : (() => {
+            for (const ch of [...el.childNodes]) {
+              if (ch.nodeType === 3 && ch.textContent?.trim()) return [ch];
+              if (isElementNode(ch) && !isSkippedChild(ch)) return [ch];
+            }
+            return [] as Node[];
+          })();
+      const metrics = sampleNodes.length
+        ? measureLineMetrics(sampleNodes, rawFontSize, style.lineHeight)
+        : null;
       const markerLineHeight =
-        Number.parseFloat(style.lineHeight) / Math.max(rawFontSize, 1) || 1.25;
-      const firstChildTextRect = (() => {
-        for (const ch of [...el.childNodes]) {
-          if (ch.nodeType === 3 && ch.textContent?.trim()) {
-            const r = nodesTextRect([ch]);
-            if (r) return r;
-          } else if (isElementNode(ch) && !isSkippedChild(ch)) {
-            const r = nodesTextRect([ch]) || ch.getBoundingClientRect();
-            if (r && r.width > 0.5 && r.height > 0.5) return r;
-          }
+        metrics?.lineHeight ||
+        Number.parseFloat(style.lineHeight) / Math.max(rawFontSize, 1) ||
+        1.25;
+      let firstChildTextRect = sampleNodes.length ? nodesTextRect(sampleNodes) : null;
+      if (!firstChildTextRect && sampleNodes.length && isElementNode(sampleNodes[0])) {
+        const r = sampleNodes[0].getBoundingClientRect();
+        if (r && r.width > 0.5 && r.height > 0.5) firstChildTextRect = r;
+      }
+      if (firstChildTextRect && metrics) {
+        const rawSingleLineH = rawFontSize * markerLineHeight;
+        const halfLeading = Math.min(
+          Math.max(0, (rawSingleLineH - metrics.firstLineHeight) / 2),
+          rawFontSize * 0.4,
+        );
+        if (halfLeading > 0.25) {
+          const contentTop = rect.top + (Number.parseFloat(style.borderTopWidth) || 0) + (Number.parseFloat(style.paddingTop) || 0);
+          firstChildTextRect = new DOMRect(
+            firstChildTextRect.left,
+            Math.max(contentTop, firstChildTextRect.top - halfLeading),
+            firstChildTextRect.width,
+            firstChildTextRect.height,
+          );
         }
-        return null;
-      })();
+      }
       const hanging = computeHangingListMarker(rect, firstChildTextRect, listMarker, rawFontSize, {
         lineHeight: markerLineHeight,
         minLeft: rootRect.left,
@@ -2554,13 +2693,15 @@ function flattenSlideEl(
         scaleX,
         scaleY,
       );
+      const markerW = Math.max(10, Math.ceil(markerBox.width));
+      const markerX = round(markerBox.x + markerBox.width - markerW);
       add({
         id: uid("text"),
         type: "text",
         name: "List marker",
-        x: round(markerBox.x),
+        x: Math.max(0, markerX),
         y: round(markerBox.y),
-        width: Math.max(10, Math.ceil(markerBox.width)),
+        width: markerW,
         height: Math.ceil(Math.max(markerBox.height, markerFontSize * markerLineHeight) + 2),
         opacity: round(opacity),
         text: hanging.text,
@@ -2572,6 +2713,19 @@ function flattenSlideEl(
         lineHeight: round(markerLineHeight),
         whiteSpace: "nowrap",
       });
+      return true;
+    };
+
+    if (allChildrenInline) {
+      const childNodesList = [...el.childNodes];
+      const emittedHanging = isOutsideHangingMarker ? emitHangingListMarker(childNodesList) : false;
+      emitTextRun(el, childNodesList, style, rect, opacity, false, emittedHanging ? undefined : listMarker ?? undefined);
+      emitPseudoElement(el, "::after", rect, style, opacity, false, nextInheritedBg);
+      return;
+    }
+
+    if (listMarker) {
+      emitHangingListMarker();
     }
 
     // Mixed children: group contiguous text nodes + inline formatting elements into single rich text runs,
@@ -2620,15 +2774,36 @@ function flattenSlideEl(
         style.overflowY === "hidden" ||
         style.overflowY === "clip");
     const childClipRect = clipsChildren
-      ? intersectRects(
-          clipRect,
-          new DOMRect(
-            rect.left + bl,
-            rect.top + bt,
-            Math.max(0, rect.width - bl - br),
-            Math.max(0, rect.height - bt - bb),
-          ),
-        )
+      ? (() => {
+          const innerL = rect.left + bl;
+          const innerT = rect.top + bt;
+          const innerW = Math.max(0, rect.width - bl - br);
+          const innerH = Math.max(0, rect.height - bt - bb);
+          const rawTl = Math.max(0, px(style.borderTopLeftRadius) - Math.max(bt, bl));
+          const rawTr = Math.max(0, px(style.borderTopRightRadius) - Math.max(bt, br));
+          const rawBr = Math.max(0, px(style.borderBottomRightRadius) - Math.max(bb, br));
+          const rawBl = Math.max(0, px(style.borderBottomLeftRadius) - Math.max(bb, bl));
+          let radii: [number, number, number, number] | undefined;
+          if (rawTl > 0.5 || rawTr > 0.5 || rawBr > 0.5 || rawBl > 0.5) {
+            const f = Math.min(
+              1,
+              rawTl + rawTr > 0 ? innerW / (rawTl + rawTr) : 1,
+              rawBl + rawBr > 0 ? innerW / (rawBl + rawBr) : 1,
+              rawTl + rawBl > 0 ? innerH / (rawTl + rawBl) : 1,
+              rawTr + rawBr > 0 ? innerH / (rawTr + rawBr) : 1,
+            );
+            radii = [rawTl * f, rawTr * f, rawBr * f, rawBl * f];
+          }
+          return intersectClipBounds(clipRect, {
+            left: innerL,
+            top: innerT,
+            right: innerL + innerW,
+            bottom: innerT + innerH,
+            width: innerW,
+            height: innerH,
+            radii,
+          });
+        })()
       : clipRect;
     for (const item of mixedItems) {
       if (item.kind === "run") {
