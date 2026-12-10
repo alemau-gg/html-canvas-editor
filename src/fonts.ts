@@ -477,9 +477,24 @@ export function getExtraFontHosts(): string[] {
   return [...hosts];
 }
 
+/**
+ * Extract all URLs from CSS `@import` rules, properly handling quoted URLs that
+ * contain semicolons (such as Google Fonts CSS2 `wght@300;400;500;600`).
+ */
+export function extractImportUrls(css: string): string[] {
+  const urls: string[] = [];
+  if (!css) return urls;
+  const re = /@import\s+(?:url\(\s*(?:"([^"]+)"|'([^']+)'|([^"')\s;]+))\s*\)|"([^"]+)"|'([^']+)')[^;]*;/gi;
+  for (const match of css.matchAll(re)) {
+    const url = (match[1] ?? match[2] ?? match[3] ?? match[4] ?? match[5] ?? "").trim();
+    if (url) urls.push(url);
+  }
+  return urls;
+}
+
 export function isAllowedFontUrl(rawUrl: string): boolean {
   const trimmed = rawUrl.trim();
-  if (!trimmed || /["'()<>\s;]/.test(trimmed)) return false;
+  if (!trimmed || /["'()<>\s\\\u0000-\u001f\u007f]/.test(trimmed)) return false;
   try {
     const parsed = new URL(trimmed, "https://fonts.googleapis.com");
     if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return false;

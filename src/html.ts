@@ -1006,7 +1006,7 @@ function parseStylesheetFromHtml(html: string): ParsedStylesheet {
     let css = (match[1] ?? "").replace(/\/\*[\s\S]*?\*\//g, "");
     css = css.replace(/@(?:keyframes|-webkit-keyframes|font-face)\b[^{]*\{(?:[^{}]*\{[^{}]*\})*[^{}]*\}/gi, "");
     css = css.replace(/@media\b[^{]*\{([\s\S]*?)\}\s*\}/gi, (_m, inner: string) => `${inner}}`);
-    css = css.replace(/@import\b[^;]*;/gi, "");
+    css = css.replace(/@import\s+(?:url\([^)]+\)|"[^"]+"|'[^']+')[^;]*;|@import\b[^;]*;/gi, "");
 
     const ruleRe = /([^{}@]+)\{([^{}]*)\}/g;
     let rm: RegExpExecArray | null;

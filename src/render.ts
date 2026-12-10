@@ -34,6 +34,9 @@ const SAFE_INLINE_STYLE_PROPS = new Set([
   "letter-spacing",
   "border-radius",
   "border-bottom",
+  "box-shadow",
+  "box-decoration-break",
+  "-webkit-box-decoration-break",
   "padding",
   "padding-top",
   "padding-right",
@@ -60,7 +63,7 @@ export function stripInlineHtmlToText(html: string): string {
     .replaceAll("&amp;", "&");
 }
 
-function sanitizeInlineStyleAttr(rawStyle: string): string {
+export function sanitizeInlineStyleAttr(rawStyle: string): string {
   const kept: string[] = [];
   for (const part of rawStyle.split(";")) {
     const colon = part.indexOf(":");
