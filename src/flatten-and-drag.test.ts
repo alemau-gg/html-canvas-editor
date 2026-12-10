@@ -9,6 +9,8 @@ import {
   parseSvgDataUriSize,
   resolveSmallBgImageRect,
   rewriteCss,
+  computeLineMetricsFromRects,
+  isInsideClosedDetails,
 } from "./flatten.ts";
 import { sanitizeInlineStyleAttr } from "./render.ts";
 import { deckToHtml, htmlToDeck } from "./html.ts";
@@ -334,4 +336,73 @@ test("rewriteCss converts modern viewport units and htmlToDeck strips semicolon 
   const titleComp = deck.slides[0]?.components.find((c) => c.text?.includes("Guide Title"));
   assert.ok(titleComp);
   assert.equal(titleComp!.color, "#004f9f");
+});
+
+test("computeLineMetricsFromRects clusters wrapped lines and infers line-height ratio", () => {
+  const multi = computeLineMetricsFromRects(
+    [
+      { top: 10, bottom: 30, height: 20, width: 120 },
+      { top: 11, bottom: 29, height: 18, width: 60 },
+      { top: 38, bottom: 58, height: 20, width: 150 },
+      { top: 66, bottom: 86, height: 20, width: 90 },
+    ],
+    16,
+    "normal",
+  );
+  assert.equal(multi.lineCount, 3);
+  assert.equal(multi.firstLineHeight, 20);
+  assert.ok(Math.abs(multi.lineHeight - 28 / 16) < 0.001);
+
+  const single = computeLineMetricsFromRects(
+    [{ top: 10, bottom: 31, height: 21, width: 140 }],
+    16,
+    "normal",
+  );
+  assert.equal(single.lineCount, 1);
+  assert.equal(single.firstLineHeight, 21);
+  assert.ok(Math.abs(single.lineHeight - 21 / 16) < 0.001);
+
+  const explicit = computeLineMetricsFromRects(
+    [{ top: 10, bottom: 30, height: 20, width: 140 }],
+    16,
+    "24px",
+  );
+  assert.equal(explicit.lineCount, 1);
+  assert.equal(explicit.lineHeight, 1.5);
+});
+
+test("isInsideClosedDetails hides non-summary descendants of closed details while keeping summary and open details visible", () => {
+  const makeNode = (tagName: string, attrs: Record<string, string> = {}) => {
+    const node: any = {
+      nodeType: 1,
+      tagName,
+      parentElement: null,
+      children: [] as any[],
+      hasAttribute: (name: string) => Object.prototype.hasOwnProperty.call(attrs, name),
+    };
+    return node;
+  };
+
+  const closedDetails = makeNode("DETAILS");
+  const summary = makeNode("SUMMARY");
+  const summarySpan = makeNode("SPAN");
+  const hiddenP = makeNode("P");
+  const hiddenText = { nodeType: 3, parentElement: hiddenP };
+  summary.parentElement = closedDetails;
+  summarySpan.parentElement = summary;
+  hiddenP.parentElement = closedDetails;
+  closedDetails.children = [summary, hiddenP];
+  summary.children = [summarySpan];
+
+  assert.equal(isInsideClosedDetails(closedDetails), false);
+  assert.equal(isInsideClosedDetails(summary), false);
+  assert.equal(isInsideClosedDetails(summarySpan), false);
+  assert.equal(isInsideClosedDetails(hiddenP), true);
+  assert.equal(isInsideClosedDetails(hiddenText as unknown as Node), true);
+
+  const openDetails = makeNode("DETAILS", { open: "" });
+  const visibleP = makeNode("P");
+  visibleP.parentElement = openDetails;
+  openDetails.children = [visibleP];
+  assert.equal(isInsideClosedDetails(visibleP), false);
 });
