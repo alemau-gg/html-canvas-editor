@@ -235,7 +235,11 @@ export function componentNode(component: SlideComponent, fillable = false): HTML
   el.style.width = `${normalized.width}px`;
   el.style.height = `${normalized.height}px`;
   el.style.opacity = String(normalized.opacity);
-  el.style.borderRadius = normalized.borderRadius != null ? `${normalized.borderRadius}px` : "";
+  el.style.borderRadius = normalized.borderRadiusCss
+    ? normalized.borderRadiusCss
+    : normalized.borderRadius != null
+      ? `${normalized.borderRadius}px`
+      : "";
   el.style.background = normalized.background ?? "";
   el.style.border = resolveComponentBorder(normalized);
   const padFallback = normalized.padding ?? 0;
@@ -255,7 +259,11 @@ export function componentNode(component: SlideComponent, fillable = false): HTML
   el.style.margin = normalized.margin != null ? `${normalized.margin}px` : "";
   el.style.boxShadow = normalized.boxShadow ?? "";
   if (normalized.clipInset) {
-    el.style.clipPath = normalized.clipInset;
+    const trimmedClip = normalized.clipInset.trim();
+    el.style.clipPath =
+      /^(?:inset|polygon|circle|ellipse|path)\(/i.test(trimmedClip) || trimmedClip.toLowerCase() === "none"
+        ? trimmedClip
+        : `inset(${trimmedClip})`;
   }
   if (normalized.rotation && Math.abs(normalized.rotation) > 0.01) {
     el.style.transform = `rotate(${normalized.rotation}deg)`;

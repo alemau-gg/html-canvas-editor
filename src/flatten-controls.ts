@@ -137,21 +137,34 @@ function findFirstDirectSummary(details: Element): Element | null {
  * - Closed `<details>` reveals ONLY its first direct `<summary>` child (and descendants).
  * - Additional `<summary>` siblings or nested `<summary>` inside wrappers remain hidden.
  */
-export function isInsideClosedDetails(el: Element): boolean {
-  let current: Element | null = el;
-  let parent: Element | null = el?.parentElement ?? null;
+export function isInsideClosedDetails(node: Node | null | undefined): boolean {
+  if (!node) return false;
+  let current: Node | null = node;
+  let prev: Node | null = null;
   let guard = 0;
 
-  while (parent && guard < 256) {
+  while (current && guard < 256) {
     guard += 1;
-    if ((parent.tagName || "").toUpperCase() === "DETAILS" && !isDetailsOpen(parent)) {
-      const firstSummary = findFirstDirectSummary(parent);
-      if (!firstSummary || current !== firstSummary) {
-        return true;
+    const curIsEl = current.nodeType === 1 || (current.nodeType == null && typeof (current as Element).tagName === "string");
+    if (
+      curIsEl &&
+      ((current as Element).tagName || "").toUpperCase() === "DETAILS" &&
+      !isDetailsOpen(current as Element)
+    ) {
+      if (prev === null) return false;
+      const prevIsEl = prev.nodeType === 1 || (prev.nodeType == null && typeof (prev as Element).tagName === "string");
+      if (prevIsEl && ((prev as Element).tagName || "").toUpperCase() === "SUMMARY") {
+        const firstSummary = findFirstDirectSummary(current as Element);
+        if (prev === firstSummary) {
+          prev = current;
+          current = current.parentElement;
+          continue;
+        }
       }
+      return true;
     }
-    current = parent;
-    parent = parent.parentElement ?? null;
+    prev = current;
+    current = current.parentElement;
   }
 
   return false;

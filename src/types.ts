@@ -53,6 +53,8 @@ export type SlideComponent = {
   objectFit?: ObjectFit;
   background?: string;
   borderRadius?: number;
+  /** Optional multi-corner CSS border-radius (e.g. "12px 12px 0px 0px"). */
+  borderRadiusCss?: string;
   border?: string;
   borderWidth?: number;
   borderStyle?: BorderStyle;

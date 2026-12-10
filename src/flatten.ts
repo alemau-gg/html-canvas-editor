@@ -8,6 +8,10 @@ import {
   normalizeFontCssOrder,
 } from "./fonts.ts";
 import { detectDeclaredPageSize } from "./html.ts";
+import { computeHangingListMarker, describeFormControl, isInsideClosedDetails } from "./flatten-controls.ts";
+import { captureCanvasOrVideoPoster, serializeSvgElement, splitBackgroundImageLayers } from "./flatten-media.ts";
+
+export { isInsideClosedDetails };
 import type { AnimationEffect, ArrowDash, ArrowHeads, ArrowStyle, BorderStyle, Deck, LayerAnimation, Slide, SlideComponent } from "./types.ts";
 import {
   SLIDE_HEIGHT,
@@ -48,39 +52,7 @@ function px(value: string | null | undefined, fallback = 0): number {
   return Number.isFinite(n) ? n : fallback;
 }
 
-/**
- * True when `node` is hidden inside a closed `<details>` element (i.e. inside
- * a `<details>` without an `open` attribute, and not part of its first direct
- * `<summary>` child).
- */
-export function isInsideClosedDetails(node: Node | null | undefined): boolean {
-  if (!node) return false;
-  let cur: Node | null = node;
-  let prev: Node | null = null;
-  while (cur) {
-    if (isElementNode(cur) && cur.tagName.toUpperCase() === "DETAILS" && !cur.hasAttribute("open")) {
-      if (prev === null) return false;
-      if (isElementNode(prev) && prev.tagName.toUpperCase() === "SUMMARY") {
-        let firstSummary: Element | null = null;
-        for (const ch of [...cur.children]) {
-          if (ch.tagName.toUpperCase() === "SUMMARY") {
-            firstSummary = ch;
-            break;
-          }
-        }
-        if (prev === firstSummary) {
-          prev = cur;
-          cur = cur.parentElement;
-          continue;
-        }
-      }
-      return true;
-    }
-    prev = cur;
-    cur = cur.parentElement;
-  }
-  return false;
-}
+
 
 function isElementNode(node: Node | null | undefined): node is Element {
   return Boolean(node && node.nodeType === 1);
@@ -617,36 +589,40 @@ function paintedBackground(style: CSSStyleDeclaration): string {
   return "";
 }
 
-/**
- * Serialise an inline <svg> with its computed colour, fill and stroke baked in
- * (they normally come from CSS/`currentColor`, which a data URI cannot see).
- */
-function svgToDataUri(el: SVGSVGElement, style: CSSStyleDeclaration, rect: DOMRect): string {
-  const clone = el.cloneNode(true) as SVGSVGElement;
-  clone.setAttribute("xmlns", "http://www.w3.org/2000/svg");
-  clone.setAttribute("width", String(Math.round(rect.width)));
-  clone.setAttribute("height", String(Math.round(rect.height)));
-  if (!clone.getAttribute("viewBox")) clone.setAttribute("viewBox", `0 0 ${rect.width} ${rect.height}`);
-  clone.removeAttribute("class");
-  clone.setAttribute("color", style.color);
-  if (!clone.hasAttribute("fill") && style.fill) clone.setAttribute("fill", style.fill);
-  if (!clone.hasAttribute("stroke") && style.stroke && style.stroke !== "none") clone.setAttribute("stroke", style.stroke);
-  if (!clone.hasAttribute("stroke-width") && style.strokeWidth) clone.setAttribute("stroke-width", style.strokeWidth);
-  // Class-styled children lose their CSS in the data URI; bake computed paint in.
-  const originals = el.querySelectorAll<SVGElement>("*");
-  clone.querySelectorAll<SVGElement>("*").forEach((node, index) => {
-    const source = originals[index];
-    if (!source || node.tagName === "title" || node.tagName === "desc") return;
-    node.removeAttribute("class");
-    const computed = getComputedStyle(source);
-    for (const prop of ["fill", "stroke", "stroke-width", "opacity", "fill-opacity", "stroke-opacity"] as const) {
-      const value = computed.getPropertyValue(prop);
-      if (value && !node.hasAttribute(prop)) node.setAttribute(prop, value);
-    }
-  });
-  const markup = new XMLSerializer().serializeToString(clone).replaceAll("currentColor", style.color);
-  if (markup.length > 200_000) return "";
-  return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(markup)}`;
+function extractRotationDeg(transformStr: string): number | undefined {
+  const m = (transformStr || "").match(/^matrix\(([^)]+)\)$/);
+  if (!m) return undefined;
+  const parts = m[1]!.split(",").map(Number);
+  if (parts.length < 4 || !parts.slice(0, 4).every(Number.isFinite)) return undefined;
+  const [a, b, c, d] = parts as [number, number, number, number];
+  if (Math.abs(a - d) > 0.02 || Math.abs(b + c) > 0.02) return undefined;
+  const deg = Math.round(((Math.atan2(b, a) * 180) / Math.PI) * 100) / 100;
+  return Math.abs(deg) >= 0.25 ? deg : undefined;
+}
+
+function intersectRects(a: DOMRect | null, b: DOMRect): DOMRect {
+  if (!a) return b;
+  const left = Math.max(a.left, b.left);
+  const top = Math.max(a.top, b.top);
+  const right = Math.max(left, Math.min(a.right, b.right));
+  const bottom = Math.max(top, Math.min(a.bottom, b.bottom));
+  return new DOMRect(left, top, right - left, bottom - top);
+}
+
+function computeClipInsetCss(
+  rect: DOMRect,
+  clipRect: DOMRect | null,
+  scaleX: number,
+  scaleY: number,
+): string | undefined {
+  if (!clipRect) return undefined;
+  const round2 = (v: number) => Math.round(v * 100) / 100;
+  const top = Math.max(0, round2((clipRect.top - rect.top) * scaleY));
+  const right = Math.max(0, round2((rect.right - clipRect.right) * scaleX));
+  const bottom = Math.max(0, round2((rect.bottom - clipRect.bottom) * scaleY));
+  const left = Math.max(0, round2((clipRect.left - rect.left) * scaleX));
+  if (top <= 0.5 && right <= 0.5 && bottom <= 0.5 && left <= 0.5) return undefined;
+  return `inset(${top}px ${right}px ${bottom}px ${left}px)`;
 }
 
 function mapRect(
@@ -730,7 +706,9 @@ function unquoteCssContent(value: string | undefined): string {
 }
 
 function computeListMarker(el: Element, style: CSSStyleDeclaration): string | null {
-  const isListItem = el.tagName.toUpperCase() === "LI" || style.display === "list-item";
+  const tagUpper = el.tagName.toUpperCase();
+  const isSummary = tagUpper === "SUMMARY" && el.parentElement?.tagName.toUpperCase() === "DETAILS";
+  const isListItem = tagUpper === "LI" || isSummary || style.display === "list-item";
   if (!isListItem) return null;
 
   const listStyleType = (style.listStyleType || "").trim();
@@ -750,6 +728,9 @@ function computeListMarker(el: Element, style: CSSStyleDeclaration): string | nu
     return null;
   }
 
+  if (lower === "disclosure-open") return "\u25bc ";
+  if (lower === "disclosure-closed") return "\u25b8 ";
+  if (isSummary) return el.parentElement!.hasAttribute("open") ? "\u25bc " : "\u25b8 ";
   if (lower === "disc") return "\u2022 ";
   if (lower === "circle") return "\u25e6 ";
   if (lower === "square") return "\u25aa ";
@@ -1164,6 +1145,7 @@ function flattenSlideEl(
   let animation: LayerAnimation | undefined;
   let currentGroupId: string | undefined;
   const round = (value: number) => Math.round(value * 100) / 100;
+  const round1 = (value: number) => Math.round(value * 10) / 10;
   const add = (component: SlideComponent) => {
     const withGroup =
       currentGroupId && !component.groupId ? { ...component, groupId: currentGroupId } : component;
@@ -1224,7 +1206,7 @@ function flattenSlideEl(
     const contentWidth = Math.max(8, contentRight - contentLeft);
 
     const rawFontSize = px(style.fontSize, 24);
-    const fontSize = Math.max(8, round(rawFontSize * scale));
+    const fontSize = Math.max(8, round1(rawFontSize * scale));
     const metrics = measureLineMetrics(visibleRunNodes, rawFontSize, style.lineHeight);
     const lineHeight = metrics.lineHeight;
     const letterSpacing = px(style.letterSpacing) * scale;
@@ -1387,12 +1369,15 @@ function flattenSlideEl(
     );
     const singleLineH = fontSize * lineHeight;
     const minLinesHeight = Math.ceil(metrics.lineCount * fontSize * lineHeight);
+    const isMultiLineWrapped = metrics.lineCount > 1 && !text.includes("\n");
     const isSingleLineOrHardBreak = metrics.lineCount <= 1 || mapped.height <= singleLineH * 1.65 || text.includes("\n");
     const widthSlack = preserveNoWrap
-      ? Math.max(12, Math.ceil(fontSize * 0.6))
-      : isSingleLineOrHardBreak
-        ? Math.max(10, Math.ceil(fontSize * 0.5))
-        : 6;
+      ? Math.max(10, Math.ceil(fontSize * 0.5))
+      : isMultiLineWrapped
+        ? 2
+        : isSingleLineOrHardBreak
+          ? Math.max(8, Math.ceil(fontSize * 0.4))
+          : 2;
 
     const alignedBox = computeAlignedTextBox(mapped.x, mapped.width, widthSlack, textAlign);
     add({
@@ -1436,6 +1421,7 @@ function flattenSlideEl(
     parentStyle: CSSStyleDeclaration,
     opacity: number,
     skipForListMarker: boolean,
+    inheritedBg: string = slide.background,
   ) => {
     if (skipForListMarker && pseudo === "::before") return;
     const view = el.ownerDocument?.defaultView ?? window;
@@ -1547,7 +1533,7 @@ function flattenSlideEl(
     const text = applyTextTransform(resolved.text, pStyle.textTransform || "none").trim();
     if (!text) return;
     const rawFs = Number.parseFloat(pStyle.fontSize) || Number.parseFloat(parentStyle.fontSize) || 14;
-    const pFontSize = Math.max(8, round(rawFs * scale));
+    const pFontSize = Math.max(8, round1(rawFs * scale));
     const pLineHeight = Number.parseFloat(pStyle.lineHeight) / Math.max(rawFs, 1) || 1.25;
     const pLetterSpacing = Number.parseFloat(pStyle.letterSpacing) * scale;
     const pPadL = Number.parseFloat(pStyle.paddingLeft) || 0;
@@ -1625,7 +1611,7 @@ function flattenSlideEl(
     const bWidth = pHasFullBorder ? round(pBt * scale) : undefined;
     const bStyle = pHasFullBorder ? ((pStyle.borderTopStyle as BorderStyle) || "solid") : undefined;
     const bColor = pHasFullBorder ? cssColorValue(pStyle.borderTopColor) : undefined;
-    const hasBadgeBox = Boolean((pBg && pBg !== slide.background) || pHasFullBorder);
+    const hasBadgeBox = Boolean((pBg && pBg !== inheritedBg) || pHasFullBorder);
     add({
       id: uid("text"),
       type: "text",
@@ -1670,7 +1656,13 @@ function flattenSlideEl(
     return "";
   };
 
-  const visit = (el: Element, inheritedOpacity: number, inheritedGroupId?: string, inheritedBg: string = slide.background) => {
+  const visit = (
+    el: Element,
+    inheritedOpacity: number,
+    inheritedGroupId?: string,
+    inheritedBg: string = slide.background,
+    clipRect: DOMRect | null = null,
+  ) => {
     if (el !== root && isInsideClosedDetails(el)) return;
     const style = computedStyleOf(el);
     const ownOpacity = Number.parseFloat(style.opacity);
@@ -1678,10 +1670,28 @@ function flattenSlideEl(
     if (style.display === "none" || style.visibility === "hidden" || opacity <= 0.01) {
       return;
     }
-    const rect = el.getBoundingClientRect();
-    if (el !== root && isVisuallyHiddenOrOffscreen(el, style, rect, rootRect)) return;
-    if (rect.width < 1 || rect.height < 1 || (rect.width < 4 && rect.height < 4)) return;
+    const rawRect = el.getBoundingClientRect();
+    if (el !== root && isVisuallyHiddenOrOffscreen(el, style, rawRect, rootRect)) return;
+    if (rawRect.width < 1 || rawRect.height < 1 || (rawRect.width < 4 && rawRect.height < 4)) return;
+    if (
+      clipRect &&
+      (rawRect.right <= clipRect.left + 0.5 ||
+        rawRect.left >= clipRect.right - 0.5 ||
+        rawRect.bottom <= clipRect.top + 0.5 ||
+        rawRect.top >= clipRect.bottom - 0.5)
+    ) {
+      return;
+    }
+    const rotation = el !== root ? extractRotationDeg(style.transform) : undefined;
+    let rect = rawRect;
+    if (rotation !== undefined && (el as HTMLElement).offsetWidth > 0 && (el as HTMLElement).offsetHeight > 0) {
+      const htmlEl = el as HTMLElement;
+      const cx = rawRect.left + rawRect.width / 2;
+      const cy = rawRect.top + rawRect.height / 2;
+      rect = new DOMRect(cx - htmlEl.offsetWidth / 2, cy - htmlEl.offsetHeight / 2, htmlEl.offsetWidth, htmlEl.offsetHeight);
+    }
     const box = mapRect(rect, rootRect, scaleX, scaleY);
+    const clipInset = rotation === undefined ? computeClipInsetCss(rect, clipRect, scaleX, scaleY) : undefined;
     animation = detectAnimation(el, root, steps);
     const tagUpper = el.tagName.toUpperCase();
 
@@ -1764,19 +1774,40 @@ function flattenSlideEl(
 
     // Inline icons/illustrations become image layers; text inside is skipped.
     if (tagUpper === "SVG") {
-      const src = svgToDataUri(el as unknown as SVGSVGElement, style, rect);
-      if (src) {
+      const svgDoc = el.ownerDocument ?? document;
+      const serializedSvg = serializeSvgElement(el as unknown as SVGSVGElement, svgDoc, style);
+      if (serializedSvg && serializedSvg.dataUri && serializedSvg.dataUri.length <= 280_000) {
         add({
           id: uid("image"),
           type: "image",
           name: el.getAttribute("aria-label") || el.querySelector("title")?.textContent?.trim() || "Icon",
           ...box,
           opacity: round(opacity),
-          src,
+          src: serializedSvg.dataUri,
           objectFit: "contain",
+          clipInset,
+          rotation,
         });
       }
       return;
+    }
+
+    if (tagUpper === "CANVAS" || tagUpper === "VIDEO") {
+      const capturedSrc = captureCanvasOrVideoPoster(el);
+      if (capturedSrc) {
+        add({
+          id: uid("image"),
+          type: "image",
+          name: el.getAttribute("aria-label") || (tagUpper === "CANVAS" ? "Chart" : "Video poster"),
+          ...box,
+          opacity: round(opacity),
+          src: capturedSrc,
+          objectFit: (style.objectFit as SlideComponent["objectFit"]) || (tagUpper === "CANVAS" ? "contain" : "cover"),
+          clipInset,
+          rotation,
+        });
+        return;
+      }
     }
 
     const elementChildrenForCell = [...el.children];
@@ -1815,7 +1846,7 @@ function flattenSlideEl(
       }
 
       const rawFsCell = px(style.fontSize, 14);
-      const fontSizeCell = Math.max(8, round(rawFsCell * scale));
+      const fontSizeCell = Math.max(8, round1(rawFsCell * scale));
       const cellMetrics = measureLineMetrics(visibleCellNodes, rawFsCell, style.lineHeight);
       const lineHeightCell = cellMetrics.lineHeight;
       const letterSpacingCell = px(style.letterSpacing) * scale;
@@ -1975,16 +2006,26 @@ function flattenSlideEl(
       return;
     }
 
+    const bgLayers = splitBackgroundImageLayers(style.backgroundImage);
+    const hasUrlBgLayer = bgLayers.some((layer) => Boolean(urlFromCss(layer)));
     const bgImage = urlFromCss(style.backgroundImage);
     // Suppress container painting for TR/THEAD/TBODY/TFOOT backgrounds so zebra stripes
     // never paint over rowspan cells from earlier rows; TD/TH cells inherit those fills instead.
     const isTableRowGroup = tagUpper === "TR" || tagUpper === "THEAD" || tagUpper === "TBODY" || tagUpper === "TFOOT";
-    const background =
+    const solidBg =
       tagUpper === "TD" || tagUpper === "TH"
         ? resolveCellBackground(el, style)
+        : isTableRowGroup || isTransparent(style.backgroundColor)
+          ? ""
+          : cssColorValue(style.backgroundColor);
+    const background =
+      tagUpper === "TD" || tagUpper === "TH"
+        ? solidBg
         : isTableRowGroup
           ? ""
-          : paintedBackground(style);
+          : hasUrlBgLayer
+            ? solidBg
+            : paintedBackground(style);
     const bt =
       style.borderTopStyle && style.borderTopStyle !== "none" && !isTransparent(style.borderTopColor)
         ? Number.parseFloat(style.borderTopWidth) || 0
@@ -2002,18 +2043,39 @@ function flattenSlideEl(
         ? Number.parseFloat(style.borderLeftWidth) || 0
         : 0;
     const hasBorder = bt > 0 && br > 0 && bb > 0 && bl > 0;
+    const rawBackdrop = (
+      style.backdropFilter ||
+      (style as CSSStyleDeclaration & { webkitBackdropFilter?: string }).webkitBackdropFilter ||
+      ""
+    ).trim();
+    const backdropFilter = rawBackdrop && rawBackdrop !== "none" ? rawBackdrop : undefined;
+    const tlR = round((Number.parseFloat(style.borderTopLeftRadius) || 0) * scale);
+    const trR = round((Number.parseFloat(style.borderTopRightRadius) || 0) * scale);
+    const brR = round((Number.parseFloat(style.borderBottomRightRadius) || 0) * scale);
+    const blR = round((Number.parseFloat(style.borderBottomLeftRadius) || 0) * scale);
+    const borderRadiusVal = tlR;
+    const borderRadiusCssVal =
+      tlR === trR && trR === brR && brR === blR ? undefined : `${tlR}px ${trR}px ${brR}px ${blR}px`;
+
     const hasPaintedBox =
       el !== root &&
       ((Boolean(background && background !== inheritedBg)) ||
         hasBorder ||
+        Boolean(backdropFilter) ||
         Boolean(style.boxShadow && style.boxShadow !== "none"));
     const nextInheritedBg =
-      background && (isGradient(background) || colorAlpha(style.backgroundColor) >= 0.99 || tagUpper === "TD" || tagUpper === "TH")
-        ? background
-        : inheritedBg;
-    const smallBgIconRect = bgImage ? resolveSmallBgImageRect(style, rect, bgImage) : null;
+      bgLayers.length > 0
+        ? bgLayers.join(", ") + (solidBg ? ` ${solidBg}` : "")
+        : background &&
+            (isGradient(background) ||
+              colorAlpha(style.backgroundColor) >= 0.99 ||
+              tagUpper === "TD" ||
+              tagUpper === "TH")
+          ? background
+          : inheritedBg;
+    const smallBgIconRect = bgImage && bgLayers.length <= 1 ? resolveSmallBgImageRect(style, rect, bgImage) : null;
 
-    // Group atomic UI controls (buttons, pills, styled links, <select>, small painted badges)
+    // Group atomic UI controls (buttons, pills, styled links, <select>, <input>, <textarea>, <progress>, <meter>, small painted badges)
     // so dragging/selecting them moves background + label + icon as one unit.
     const rawElementChildren = [...el.children].filter((child) => !isSkippedChild(child));
     const allInlineNow =
@@ -2025,6 +2087,9 @@ function flattenSlideEl(
       (tagUpper === "BUTTON" ||
         tagUpper === "SELECT" ||
         tagUpper === "INPUT" ||
+        tagUpper === "TEXTAREA" ||
+        tagUpper === "PROGRESS" ||
+        tagUpper === "METER" ||
         (tagUpper === "A" && (hasPaintedBox || rect.height <= 64)) ||
         (hasPaintedBox && allInlineNow && rect.height <= 72 && rect.width <= 440 && visibleText(el).length > 0 && visibleText(el).length <= 80));
     if (isAtomicControl) {
@@ -2032,8 +2097,8 @@ function flattenSlideEl(
       currentGroupId = groupId;
     }
 
-    const emitPaintedBox = () => {
-      if (!hasPaintedBox) return;
+    const emitPaintedBox = (forceTransparent = false) => {
+      if (!hasPaintedBox && !forceTransparent) return;
       const bWidth = hasBorder ? round(bt * scale) : undefined;
       const bStyle = hasBorder ? ((style.borderTopStyle as BorderStyle) || "solid") : undefined;
       const bColor = hasBorder ? cssColorValue(style.borderTopColor) : undefined;
@@ -2045,18 +2110,23 @@ function flattenSlideEl(
         ...box,
         opacity: round(opacity),
         background: background || "transparent",
-        borderRadius: round((Number.parseFloat(style.borderRadius) || 0) * scale),
+        borderRadius: borderRadiusVal,
+        borderRadiusCss: borderRadiusCssVal,
         border: borderStr,
         borderWidth: bWidth,
         borderStyle: bStyle,
         borderColor: bColor,
         boxShadow: style.boxShadow && style.boxShadow !== "none" ? style.boxShadow : undefined,
+        backdropFilter,
+        clipInset,
+        rotation,
       });
     };
 
     const emitBgImageLayer = () => {
-      if (!bgImage) return;
-      if (smallBgIconRect) {
+      if (bgLayers.length === 0) return;
+      if (!hasUrlBgLayer) return;
+      if (bgLayers.length === 1 && smallBgIconRect && bgImage) {
         const iconBox = mapRect(smallBgIconRect, rootRect, scaleX, scaleY);
         add({
           id: uid("image"),
@@ -2066,36 +2136,55 @@ function flattenSlideEl(
           opacity: round(opacity),
           src: bgImage,
           objectFit: "contain",
+          clipInset,
+          rotation,
         });
-      } else {
-        add({
-          id: uid("image"),
-          type: "image",
-          name: "Background image",
-          ...box,
-          opacity: round(opacity),
-          src: bgImage,
-          objectFit: style.backgroundSize === "contain" ? "contain" : "cover",
-          borderRadius: round((Number.parseFloat(style.borderRadius) || 0) * scale),
-        });
+        return;
+      }
+      for (const layer of bgLayers) {
+        if (isGradient(layer)) {
+          add({
+            id: uid("container"),
+            type: "container",
+            name: "Background gradient",
+            ...box,
+            opacity: round(opacity),
+            background: layer,
+            borderRadius: borderRadiusVal,
+            borderRadiusCss: borderRadiusCssVal,
+            clipInset,
+            rotation,
+          });
+        } else {
+          const layerUrl = urlFromCss(layer);
+          if (!layerUrl) continue;
+          add({
+            id: uid("image"),
+            type: "image",
+            name: "Background image",
+            ...box,
+            opacity: round(opacity),
+            src: layerUrl,
+            objectFit: style.backgroundSize === "contain" ? "contain" : "cover",
+            borderRadius: borderRadiusVal,
+            borderRadiusCss: borderRadiusCssVal,
+            clipInset,
+            rotation,
+          });
+        }
       }
     };
 
-    if (tagUpper === "SELECT" || tagUpper === "INPUT") {
-      if (tagUpper === "INPUT") {
-        const inp = el as HTMLInputElement;
-        const inputType = (inp.type || "text").toLowerCase();
-        if (inputType === "hidden") return;
-        if (inputType === "checkbox" || inputType === "radio") {
-          const isRadio = inputType === "radio";
+    if (tagUpper === "SELECT" || tagUpper === "INPUT" || tagUpper === "TEXTAREA" || tagUpper === "PROGRESS" || tagUpper === "METER") {
+      if (tagUpper !== "SELECT") {
+        const ctrl = describeFormControl(el, style);
+        if (!ctrl) return;
+        if (ctrl.kind === "checkbox" || ctrl.kind === "radio") {
+          const isRadio = ctrl.kind === "radio";
           const minSide = Math.max(12, Math.min(box.width, box.height));
           const radius = isRadio ? round(minSide / 2) : Math.max(3, round(minSide * 0.2));
-          const accentRaw = (style.accentColor || "").trim();
-          const accent =
-            accentRaw && accentRaw.toLowerCase() !== "auto" && !isTransparent(accentRaw)
-              ? cssColorValue(accentRaw)
-              : "#2563eb";
-          if (inp.checked) {
+          const accent = ctrl.accentColor || "#2563eb";
+          if (ctrl.checked) {
             add({
               id: uid("container"),
               type: "container",
@@ -2120,7 +2209,7 @@ function flattenSlideEl(
                 borderRadius: round(dotSize / 2),
               });
             } else {
-              const checkFs = Math.max(10, round(minSide * 0.72));
+              const checkFs = Math.max(10, round1(minSide * 0.72));
               add({
                 id: uid("text"),
                 type: "text",
@@ -2159,31 +2248,172 @@ function flattenSlideEl(
           }
           return;
         }
-        if (inputType === "range" || inputType === "color" || inputType === "file" || inputType === "image") {
-          emitPaintedBox();
-          emitBgImageLayer();
+        if (ctrl.kind === "range") {
+          const trackH = Math.max(4, Math.min(8, round(box.height * 0.28)));
+          const trackY = round(box.y + (box.height - trackH) / 2);
+          const ratio = Math.max(0, Math.min(1, ctrl.ratio ?? 0.5));
+          const thumbSize = Math.max(12, Math.min(20, round(Math.min(box.height, 18))));
+          const accent = ctrl.accentColor || "#2563eb";
+          add({
+            id: uid("container"),
+            type: "container",
+            name: "Slider track",
+            x: round(box.x),
+            y: trackY,
+            width: round(box.width),
+            height: trackH,
+            opacity: round(opacity),
+            background: "#e5e7eb",
+            borderRadius: round(trackH / 2),
+          });
+          if (ratio > 0.01) {
+            add({
+              id: uid("container"),
+              type: "container",
+              name: "Slider fill",
+              x: round(box.x),
+              y: trackY,
+              width: Math.max(4, round(box.width * ratio)),
+              height: trackH,
+              opacity: round(opacity),
+              background: accent,
+              borderRadius: round(trackH / 2),
+            });
+          }
+          const thumbX = round(box.x + Math.max(0, Math.min(box.width - thumbSize, (box.width - thumbSize) * ratio)));
+          add({
+            id: uid("container"),
+            type: "container",
+            name: "Slider thumb",
+            x: thumbX,
+            y: round(box.y + (box.height - thumbSize) / 2),
+            width: thumbSize,
+            height: thumbSize,
+            opacity: round(opacity),
+            background: accent,
+            borderRadius: round(thumbSize / 2),
+            border: "2px solid #ffffff",
+            borderWidth: 2,
+            borderStyle: "solid",
+            borderColor: "#ffffff",
+            boxShadow: "0 1px 3px rgba(0,0,0,0.25)",
+          });
           return;
         }
+        if (ctrl.kind === "color") {
+          emitPaintedBox();
+          const inset = Math.min(4, Math.floor(Math.min(box.width, box.height) * 0.18));
+          add({
+            id: uid("container"),
+            type: "container",
+            name: "Color swatch",
+            x: round(box.x + inset),
+            y: round(box.y + inset),
+            width: Math.max(4, round(box.width - inset * 2)),
+            height: Math.max(4, round(box.height - inset * 2)),
+            opacity: round(opacity),
+            background: ctrl.swatchColor || "#000000",
+            borderRadius: Math.max(2, borderRadiusVal - inset),
+          });
+          return;
+        }
+        if (ctrl.kind === "progress" || ctrl.kind === "meter") {
+          const trackBg = background && background !== inheritedBg ? background : "#e5e7eb";
+          const radius = borderRadiusVal > 0 ? borderRadiusVal : round(box.height / 2);
+          add({
+            id: uid("container"),
+            type: "container",
+            name: ctrl.kind === "progress" ? "Progress track" : "Meter track",
+            ...box,
+            opacity: round(opacity),
+            background: trackBg,
+            borderRadius: radius,
+            border: hasBorder ? `${round(bt * scale)}px ${(style.borderTopStyle as BorderStyle) || "solid"} ${cssColorValue(style.borderTopColor)}` : undefined,
+            borderWidth: hasBorder ? round(bt * scale) : undefined,
+            borderStyle: hasBorder ? ((style.borderTopStyle as BorderStyle) || "solid") : undefined,
+            borderColor: hasBorder ? cssColorValue(style.borderTopColor) : undefined,
+          });
+          const fillColor =
+            ctrl.kind === "meter"
+              ? ctrl.meterState === "critical"
+                ? "#dc2626"
+                : ctrl.meterState === "suboptimal"
+                  ? "#d97706"
+                  : "#16a34a"
+              : ctrl.accentColor || "#2563eb";
+          const ratio = ctrl.indeterminate ? 0.4 : Math.max(0, Math.min(1, ctrl.ratio ?? 0));
+          if (ratio > 0.005) {
+            add({
+              id: uid("container"),
+              type: "container",
+              name: ctrl.kind === "progress" ? "Progress fill" : "Meter fill",
+              x: round(box.x),
+              y: round(box.y),
+              width: Math.max(4, round(box.width * ratio)),
+              height: round(box.height),
+              opacity: round(opacity),
+              background: fillColor,
+              borderRadius: radius,
+            });
+          }
+          return;
+        }
+        // text-input, textarea, button, file
+        emitPaintedBox();
+        emitBgImageLayer();
+        const labelText = ctrl.displayText;
+        if (labelText) {
+          const rawFs = Number.parseFloat(style.fontSize) || 14;
+          const ctrlFontSize = Math.max(8, round1(rawFs * scale));
+          const ctrlLineHeight = Number.parseFloat(style.lineHeight) / Math.max(rawFs, 1) || 1.25;
+          const padL = (Number.parseFloat(style.paddingLeft) || 10) + (Number.parseFloat(style.borderLeftWidth) || 0);
+          const padR = Math.max(
+            (Number.parseFloat(style.paddingRight) || 10) + (Number.parseFloat(style.borderRightWidth) || 0),
+            smallBgIconRect ? rect.right - smallBgIconRect.left + 6 : 10,
+          );
+          const padT = (Number.parseFloat(style.paddingTop) || 6) + (Number.parseFloat(style.borderTopWidth) || 0);
+          const padB = (Number.parseFloat(style.paddingBottom) || 6) + (Number.parseFloat(style.borderBottomWidth) || 0);
+          const textW = Math.max(16, rect.width - padL - padR);
+          const textH = ctrl.multiline ? Math.max(rawFs * ctrlLineHeight, rect.height - padT - padB) : rawFs * ctrlLineHeight;
+          const textTop = ctrl.multiline ? rect.top + padT : rect.top + (rect.height - textH) / 2;
+          const mapped = mapRect(new DOMRect(rect.left + padL, textTop, textW, textH), rootRect, scaleX, scaleY);
+          const resolvedColor = ctrl.isPlaceholder ? "#9ca3af" : cssColorValue(style.color);
+          add({
+            id: uid("text"),
+            type: "text",
+            name: el.getAttribute("aria-label") || layerName(labelText),
+            x: round(mapped.x),
+            y: round(mapped.y),
+            width: Math.ceil(mapped.width) + 6,
+            height: Math.ceil(Math.max(mapped.height, ctrlFontSize * ctrlLineHeight)) + 2,
+            opacity: round(opacity),
+            text: labelText,
+            fontSize: ctrlFontSize,
+            fontWeight: Number.parseInt(style.fontWeight, 10) || (ctrl.kind === "button" ? 600 : 400),
+            fontFamily: style.fontFamily,
+            color: resolvedColor,
+            textAlign: ctrl.kind === "button" ? "center" : "left",
+            lineHeight: round(ctrlLineHeight),
+            whiteSpace: ctrl.multiline ? "pre-wrap" : "nowrap",
+            clipInset,
+          });
+        }
+        return;
       }
+
+      // SELECT
       emitPaintedBox();
       emitBgImageLayer();
-      let labelText = "";
-      if (tagUpper === "SELECT") {
-        const sel = el as HTMLSelectElement;
-        labelText = (sel.selectedOptions?.[0]?.textContent ?? sel.options?.[0]?.textContent ?? "").replace(/\s+/g, " ").trim();
-      } else {
-        const inp = el as HTMLInputElement;
-        const rawVal = inp.type === "password" && inp.value ? "•".repeat(Math.min(inp.value.length, 16)) : inp.value;
-        labelText = (rawVal || inp.placeholder || "").trim();
-      }
+      const sel = el as HTMLSelectElement;
+      const labelText = (sel.selectedOptions?.[0]?.textContent ?? sel.options?.[0]?.textContent ?? "").replace(/\s+/g, " ").trim();
       if (labelText) {
         const rawFs = Number.parseFloat(style.fontSize) || 14;
-        const ctrlFontSize = Math.max(8, round(rawFs * scale));
+        const ctrlFontSize = Math.max(8, round1(rawFs * scale));
         const ctrlLineHeight = Number.parseFloat(style.lineHeight) / Math.max(rawFs, 1) || 1.25;
         const padL = (Number.parseFloat(style.paddingLeft) || 10) + (Number.parseFloat(style.borderLeftWidth) || 0);
         const padR = Math.max(
           (Number.parseFloat(style.paddingRight) || 10) + (Number.parseFloat(style.borderRightWidth) || 0),
-          smallBgIconRect ? rect.right - smallBgIconRect.left + 6 : tagUpper === "SELECT" ? 24 : 10,
+          smallBgIconRect ? rect.right - smallBgIconRect.left + 6 : 24,
         );
         const textH = rawFs * ctrlLineHeight;
         const textW = Math.max(16, rect.width - padL - padR);
@@ -2206,6 +2436,7 @@ function flattenSlideEl(
           textAlign: "left",
           lineHeight: round(ctrlLineHeight),
           whiteSpace: "nowrap",
+          clipInset,
         });
       }
       return;
@@ -2214,8 +2445,8 @@ function flattenSlideEl(
     if (smallBgIconRect) {
       emitPaintedBox();
       emitBgImageLayer();
-    } else if (bgImage) {
-      if (hasBorder || (style.boxShadow && style.boxShadow !== "none")) emitPaintedBox();
+    } else if (hasUrlBgLayer) {
+      emitPaintedBox();
       emitBgImageLayer();
     } else {
       emitPaintedBox();
@@ -2283,25 +2514,42 @@ function flattenSlideEl(
       elementChildren.every((child) => isInlineFormattingElement(child));
 
     const listMarker = computeListMarker(el, style);
-    emitPseudoElement(el, "::before", rect, style, opacity, Boolean(listMarker && tagUpper === "LI"));
+    const skipBeforeForMarker = Boolean(
+      listMarker && (tagUpper === "LI" || (tagUpper === "SUMMARY" && (style.listStyleType || "").toLowerCase() === "none")),
+    );
+    emitPseudoElement(el, "::before", rect, style, opacity, skipBeforeForMarker, nextInheritedBg);
 
     if (allChildrenInline) {
       emitTextRun(el, [...el.childNodes], style, rect, opacity, false, listMarker ?? undefined);
-      emitPseudoElement(el, "::after", rect, style, opacity, false);
+      emitPseudoElement(el, "::after", rect, style, opacity, false, nextInheritedBg);
       return;
     }
 
     if (listMarker) {
       const rawFontSize = Number.parseFloat(style.fontSize) || 16;
-      const markerFontSize = Math.max(8, round(rawFontSize * scale));
+      const markerFontSize = Math.max(8, round1(rawFontSize * scale));
       const markerLineHeight =
         Number.parseFloat(style.lineHeight) / Math.max(rawFontSize, 1) || 1.25;
-      const markerText = listMarker.trim();
-      const padT = (Number.parseFloat(style.paddingTop) || 0) + (Number.parseFloat(style.borderTopWidth) || 0);
-      const gutterRaw = Math.max(rawFontSize * 0.9, listMarker.length * rawFontSize * 0.6);
-      const markerRawLeft = Math.max(rootRect.left, rect.left - gutterRaw);
+      const firstChildTextRect = (() => {
+        for (const ch of [...el.childNodes]) {
+          if (ch.nodeType === 3 && ch.textContent?.trim()) {
+            const r = nodesTextRect([ch]);
+            if (r) return r;
+          } else if (isElementNode(ch) && !isSkippedChild(ch)) {
+            const r = nodesTextRect([ch]) || ch.getBoundingClientRect();
+            if (r && r.width > 0.5 && r.height > 0.5) return r;
+          }
+        }
+        return null;
+      })();
+      const hanging = computeHangingListMarker(rect, firstChildTextRect, listMarker, rawFontSize, {
+        lineHeight: markerLineHeight,
+        minLeft: rootRect.left,
+        paddingLeft: Number.parseFloat(style.paddingLeft) || 0,
+        paddingTop: Number.parseFloat(style.paddingTop) || 0,
+      });
       const markerBox = mapRect(
-        new DOMRect(markerRawLeft, rect.top + padT, Math.max(gutterRaw, rawFontSize), rawFontSize * markerLineHeight),
+        new DOMRect(hanging.left, hanging.top, hanging.width, hanging.height),
         rootRect,
         scaleX,
         scaleY,
@@ -2312,16 +2560,17 @@ function flattenSlideEl(
         name: "List marker",
         x: round(markerBox.x),
         y: round(markerBox.y),
-        width: Math.max(12, Math.ceil(markerBox.width)),
+        width: Math.max(10, Math.ceil(markerBox.width)),
         height: Math.ceil(Math.max(markerBox.height, markerFontSize * markerLineHeight) + 2),
         opacity: round(opacity),
-        text: markerText,
+        text: hanging.text,
         fontSize: markerFontSize,
         fontWeight: Number.parseInt(style.fontWeight, 10) || 400,
         fontFamily: style.fontFamily,
         color: cssColorValue(style.color),
-        textAlign: "left",
+        textAlign: hanging.textAlign,
         lineHeight: round(markerLineHeight),
+        whiteSpace: "nowrap",
       });
     }
 
@@ -2362,15 +2611,34 @@ function flattenSlideEl(
     flushRun();
 
     mixedItems.sort((a, b) => a.rank[0] - b.rank[0] || a.rank[1] - b.rank[1] || a.order - b.order);
+    const clipsChildren =
+      el !== root &&
+      (style.overflow === "hidden" ||
+        style.overflow === "clip" ||
+        style.overflowX === "hidden" ||
+        style.overflowX === "clip" ||
+        style.overflowY === "hidden" ||
+        style.overflowY === "clip");
+    const childClipRect = clipsChildren
+      ? intersectRects(
+          clipRect,
+          new DOMRect(
+            rect.left + bl,
+            rect.top + bt,
+            Math.max(0, rect.width - bl - br),
+            Math.max(0, rect.height - bt - bb),
+          ),
+        )
+      : clipRect;
     for (const item of mixedItems) {
       if (item.kind === "run") {
         emitTextRun(el, item.nodes, style, rect, opacity, true);
       } else {
-        visit(item.el, opacity, groupId, nextInheritedBg);
+        visit(item.el, opacity, groupId, nextInheritedBg, childClipRect);
         currentGroupId = groupId;
       }
     }
-    emitPseudoElement(el, "::after", rect, style, opacity, false);
+    emitPseudoElement(el, "::after", rect, style, opacity, false, nextInheritedBg);
     } finally {
       restoreCounters();
     }

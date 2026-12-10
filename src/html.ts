@@ -197,9 +197,11 @@ function cssSize(component: SlideComponent): string {
     `width:${component.width}px`,
     `height:${component.height}px`,
     `opacity:${component.opacity}`,
-    component.borderRadius != null
-      ? `border-radius:${component.borderRadius}px`
-      : "",
+    component.borderRadiusCss
+      ? `border-radius:${component.borderRadiusCss}`
+      : component.borderRadius != null
+        ? `border-radius:${component.borderRadius}px`
+        : "",
     component.background ? `background:${component.background}` : "",
     border ? `border:${border}` : "",
     formatComponentPaddingCss(component),
@@ -590,6 +592,11 @@ function parseExportedDeck(html: string): Deck | null {
         opacity: Number(styleValue(boxStyle, "opacity") || 1),
         background: styleValue(boxStyle, "background") || undefined,
         borderRadius: styleValue(boxStyle, "border-radius") ? px(styleValue(boxStyle, "border-radius"), 0) : undefined,
+        borderRadiusCss: (() => {
+          const rawR = styleValue(boxStyle, "border-radius").trim();
+          if (!rawR) return undefined;
+          return rawR.split(/\s+/).length > 1 || rawR.includes("/") || rawR.includes("%") ? rawR : undefined;
+        })(),
         border: borderStr,
         borderWidth: parsedBorder && parsedBorder.width > 0 ? parsedBorder.width : undefined,
         borderStyle: parsedBorder && parsedBorder.width > 0 ? parsedBorder.style : undefined,
