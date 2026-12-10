@@ -85,18 +85,6 @@ export type SlideComponent = {
   arrowCurve?: number;
   strokeColor?: string;
   strokeWidth?: number;
-  wordSpacing?: number;
-  fontVariantNumeric?: string;
-  wordBreak?: "normal" | "break-word" | "break-all";
-  verticalAlign?: "top" | "middle" | "bottom";
-  textOverflow?: "clip" | "ellipsis";
-  paddingTop?: number;
-  paddingRight?: number;
-  paddingBottom?: number;
-  paddingLeft?: number;
-  clipInset?: string;
-  rotation?: number;
-  backdropFilter?: string;
 };
 
 /**
