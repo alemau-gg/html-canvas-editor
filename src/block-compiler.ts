@@ -1,11 +1,13 @@
 import { readFileSync } from "node:fs";
-import puppeteer, { type Browser, type HTTPRequest } from "puppeteer-core";
-import { normalizeBlock } from "./block-compiler-entry.ts";
+import puppeteer, { type Browser, type BrowserContext, type HTTPRequest, type Page } from "puppeteer-core";
+import { normalizeBlock, type InheritedBlockStyle } from "./block-compiler-entry.ts";
 import { extractImportUrls, getCustomFontUrls, getExtraFontHosts, isAllowedFontUrl } from "./fonts.ts";
 import { decodeHtmlEntities, htmlToDeck } from "./html.ts";
 import { findChromiumExecutable } from "./pdf.ts";
 import { safeHref, type CompiledHtmlBlock } from "./types.ts";
+export type { InheritedBlockStyle } from "./block-compiler-entry.ts";
 export type { CompiledHtmlBlock } from "./types.ts";
+export type BrowserCompiledHtmlBlock = CompiledHtmlBlock & { warnings: string[]; elapsedMs: number };
 
 export interface CompileHtmlBlockOptions {
   html: string;
@@ -15,7 +17,9 @@ export interface CompileHtmlBlockOptions {
   pageHeight?: number;
   fontUrls?: string[];
   baseFontFamily?: string;
+  inheritedStyle?: InheritedBlockStyle;
   timeoutMs?: number;
+  queueTimeoutMs?: number;
   disableChromium?: boolean;
 }
 
@@ -37,40 +41,117 @@ function cleanFragment(html: string): string {
         }));
 }
 
-let browser: Promise<Browser> | undefined;
-let harness: string | undefined;
-let idle: NodeJS.Timeout | undefined;
-let queue = Promise.resolve();
+const MAX_CONCURRENT_CONTEXTS = 3;
+const IDLE_TIMEOUT_MS = 300_000;
+export const FONT_DEADLINE_MS = 800;
 
-function enqueue<T>(work: () => Promise<T>): Promise<T> {
-  const job = queue.then(work);
-  queue = job.then(() => {}, () => {});
-  return job;
+interface BrowserWorkOptions {
+  timeoutMs?: number;
+  queueTimeoutMs?: number;
 }
 
-async function getBrowser() {
-  if (!browser) {
-    browser = puppeteer.launch({
+class BrowserWorkError extends Error {}
+
+interface Waiter {
+  grant: () => void;
+  cancel: (reason: Error) => void;
+}
+
+interface BrowserPool {
+  browser?: Promise<Browser>;
+  idle?: NodeJS.Timeout;
+  active: Set<AbortController>;
+  waiting: Set<Waiter>;
+}
+
+function newPool(): BrowserPool {
+  return { active: new Set(), waiting: new Set() };
+}
+
+let pool = newPool();
+let shutdown: Promise<void> | undefined;
+let harness: string | undefined;
+
+function acquire(current: BrowserPool, queueTimeoutMs: number): Promise<AbortController> {
+  if (shutdown) return Promise.reject(new BrowserWorkError("Browser layout is shutting down."));
+  clearTimeout(current.idle);
+  return new Promise((resolve, reject) => {
+    let timer: NodeJS.Timeout | undefined;
+    function remove() {
+      clearTimeout(timer);
+      current.waiting.delete(waiter);
+    }
+    const waiter: Waiter = {
+      grant: () => {
+        remove();
+        const controller = new AbortController();
+        current.active.add(controller);
+        resolve(controller);
+      },
+      cancel: reason => { remove(); reject(reason); },
+    };
+    if (current.active.size < MAX_CONCURRENT_CONTEXTS) waiter.grant();
+    else {
+      current.waiting.add(waiter);
+      timer = setTimeout(() => waiter.cancel(new BrowserWorkError("Browser layout queue took too long.")), queueTimeoutMs);
+    }
+  });
+}
+
+function release(current: BrowserPool, controller: AbortController) {
+  current.active.delete(controller);
+  if (current !== pool) return;
+  current.waiting.values().next().value?.grant();
+  if (!current.active.size) {
+    current.idle = setTimeout(() => void closeBlockCompiler(), IDLE_TIMEOUT_MS).unref();
+  }
+}
+
+function getBrowser(current: BrowserPool) {
+  if (!current.browser) {
+    const pending = puppeteer.launch({
       executablePath: findChromiumExecutable(), headless: true, pipe: true,
-      handleSIGTERM: false, handleSIGINT: false,
+      handleSIGTERM: false, handleSIGINT: false, handleSIGHUP: false,
+      timeout: 5000, protocolTimeout: 8000,
       args: ["--no-sandbox", "--disable-dev-shm-usage", "--font-render-hinting=none",
         "--disable-background-networking", "--host-resolver-rules=MAP * ~NOTFOUND"],
     });
-    // Keep the pending launch shared even if the first caller times out.
-    const pending = browser;
-    const reset = () => { if (browser === pending) browser = undefined; };
-    void pending.then(instance => instance.once("disconnected", reset), reset);
+    current.browser = pending;
+    const reset = () => { if (current.browser === pending) current.browser = undefined; };
+    void pending.then(instance => { instance.once("disconnected", reset); }, reset);
   }
-  return browser;
+  return current.browser;
 }
 
+/** Reject queued and running work immediately; close Chromium even after a late launch. */
 export function closeBlockCompiler(): Promise<void> {
-  return enqueue(async () => {
-    clearTimeout(idle);
-    const current = await browser?.catch(() => undefined);
-    browser = undefined;
-    await current?.close().catch(() => current.process()?.kill("SIGKILL"));
+  if (shutdown) return shutdown;
+  const current = pool;
+  pool = newPool();
+  clearTimeout(current.idle);
+  const reason = new BrowserWorkError("Browser layout is shutting down.");
+  for (const waiter of current.waiting) waiter.cancel(reason);
+  for (const controller of current.active) controller.abort(reason);
+  let instance: Browser | undefined;
+  let force = false;
+  let killTimer: NodeJS.Timeout;
+  const close = current.browser?.then(async browser => {
+    instance = browser;
+    if (force) browser.process()?.kill("SIGKILL");
+    else await browser.close();
+  }).catch(() => { instance?.process()?.kill("SIGKILL"); });
+  if (!close) return Promise.resolve();
+  shutdown = Promise.race([close, new Promise<void>(resolve => {
+    killTimer = setTimeout(() => {
+      force = true;
+      instance?.process()?.kill("SIGKILL");
+      resolve();
+    }, 1500);
+  })]).finally(() => {
+    clearTimeout(killTimer);
+    shutdown = undefined;
   });
+  return shutdown;
 }
 
 function allowedFont(url: string, hosts: string[]) {
@@ -105,40 +186,91 @@ async function intercept(req: HTTPRequest, hosts: string[], signal: AbortSignal,
   }
 }
 
-async function measure(options: CompileHtmlBlockOptions, hosts: string[], signal: AbortSignal) {
-  harness ??= readFileSync(new URL("../dist/block-compiler.iife.js", import.meta.url), "utf8");
-  const instance = await getBrowser();
-  signal.throwIfAborted();
-  const context = await instance.createBrowserContext();
-  let closing: Promise<void> | undefined;
-  const dispose = () => closing ??= context.close().catch(() => {});
-  signal.addEventListener("abort", dispose, { once: true });
-  try {
-    signal.throwIfAborted();
-    const page = await context.newPage();
-    if (options.pageWidth && options.pageHeight) {
-      await page.setViewport({ width: options.pageWidth, height: options.pageHeight });
+export interface BrowserRenderContext {
+  page: Page;
+  signal: AbortSignal;
+  fontHosts: string[];
+  warnings: Set<string>;
+}
+
+/** A bounded lease of the warm browser. Mount only trusted rendering code in this page. */
+export async function withBrowserContext<T>(
+  run: (render: BrowserRenderContext) => Promise<T>, options: BrowserWorkOptions = {},
+): Promise<T> {
+  const current = pool;
+  const controller = await acquire(current, options.queueTimeoutMs ?? 5000);
+  const { signal } = controller;
+  const timer = setTimeout(() => controller.abort(new BrowserWorkError("Browser layout took too long.")), options.timeoutMs ?? 4000);
+  let onAbort: () => void = () => {};
+  const aborted = new Promise<never>((_, reject) => {
+    onAbort = () => reject(signal.reason);
+    if (signal.aborted) onAbort();
+    else signal.addEventListener("abort", onAbort, { once: true });
+  });
+  const work = (async () => {
+    let context: BrowserContext | undefined;
+    let closing: Promise<void> | undefined;
+    const dispose = () => {
+      if (context) closing ??= context.close().catch(() => {});
+    };
+    signal.addEventListener("abort", dispose, { once: true });
+    try {
+      signal.throwIfAborted();
+      const browser = await getBrowser(current);
+      signal.throwIfAborted();
+      context = await browser.createBrowserContext();
+      signal.throwIfAborted();
+      const page = await context.newPage();
+      const warnings = new Set<string>();
+      const fontHosts = ["fonts.googleapis.com", "fonts.gstatic.com", ...getExtraFontHosts()];
+      const sources = fontHosts.filter(h => /^[a-z0-9.-]+$/.test(h)).map(h => `http://${h}:* https://${h}:*`).join(" ");
+      const csp = `default-src 'none'; script-src 'none'; base-uri 'none'; form-action 'none'; img-src data: blob:; ` +
+        `style-src 'unsafe-inline' data: blob: ${sources}; font-src data: blob: ${sources}`;
+      // The CSP blocks all document scripts. DevTools evaluation must still be
+      // able to schedule layout/font callbacks in the trusted harness.
+      await page.setBypassServiceWorker(true);
+      await page.setRequestInterception(true);
+      let fontDeadline: AbortSignal | undefined;
+      page.on("request", req => {
+        if (["stylesheet", "font"].includes(req.resourceType())) {
+          fontDeadline ??= AbortSignal.any([signal, AbortSignal.timeout(FONT_DEADLINE_MS)]);
+        }
+        void intercept(req, fontHosts, fontDeadline ?? signal, warnings).catch(() => {});
+      });
+      await page.setContent(`<!doctype html><meta http-equiv="Content-Security-Policy" content="${csp}"><body>`);
+      signal.throwIfAborted();
+      return await run({ page, signal, fontHosts, warnings });
+    } finally {
+      signal.removeEventListener("abort", dispose);
+      // A context that resolved after abort still closes here. Keep its slot until then.
+      dispose();
+      await closing;
+      release(current, controller);
     }
-    const warnings = new Set<string>();
-    await page.setRequestInterception(true);
-    const sources = hosts.filter(h => /^[a-z0-9.-]+$/.test(h)).map(h => `http://${h}:* https://${h}:*`).join(" ");
-    const csp = `default-src 'none'; script-src 'none'; base-uri 'none'; form-action 'none'; img-src data: blob:; ` +
-      `style-src 'unsafe-inline' data: blob: ${sources}; font-src data: blob: ${sources}`;
-    await page.setContent(`<!doctype html><meta http-equiv="Content-Security-Policy" content="${csp}"><body>`);
-    await page.evaluate(harness);
-    const deadline = AbortSignal.any([signal, AbortSignal.timeout(800)]);
-    page.on("request", req => { void intercept(req, hosts, deadline, warnings).catch(() => {}); });
-    const block = await page.evaluate(input => window.__compileHtmlBlock(input), { ...options, fontHosts: hosts });
-    block.fontUrls = block.fontUrls.filter(url => allowedFont(url, hosts));
-    block.warnings.push(...warnings);
-    return { ...block, compiler: "chromium" as const };
+  })();
+  try {
+    return await Promise.race([work, aborted]);
   } finally {
-    signal.removeEventListener("abort", dispose);
-    await dispose();
+    clearTimeout(timer);
+    signal.removeEventListener("abort", onAbort);
   }
 }
 
-function fallback(options: CompileHtmlBlockOptions, hosts: string[], warning: string): CompiledHtmlBlock {
+async function measure(options: CompileHtmlBlockOptions, render: BrowserRenderContext) {
+  const { page, fontHosts, warnings } = render;
+  harness ??= readFileSync(new URL("../dist/block-compiler.iife.js", import.meta.url), "utf8");
+  if (options.pageWidth != null || options.pageHeight != null) {
+    await page.setViewport({ width: Math.round(options.pageWidth ?? options.width ?? options.maxWidth ?? 1200),
+      height: Math.round(options.pageHeight ?? 1080) });
+  }
+  await page.evaluate(harness);
+  const block = await page.evaluate(input => window.__compileHtmlBlock(input), { ...options, fontHosts });
+  block.fontUrls = block.fontUrls.filter(url => allowedFont(url, fontHosts));
+  block.warnings.push(...warnings);
+  return { ...block, compiler: "chromium" as const };
+}
+
+function fallback(options: CompileHtmlBlockOptions, hosts: string[], warning: string): Omit<BrowserCompiledHtmlBlock, "elapsedMs"> {
   const width = options.width ?? options.maxWidth;
   try {
     const deck = htmlToDeck(`<body style="width:${width}px"><div style="position:absolute;left:0;top:0;width:${width}px">${options.html}</div></body>`);
@@ -152,33 +284,33 @@ function fallback(options: CompileHtmlBlockOptions, hosts: string[], warning: st
   }
 }
 
-export async function compileHtmlBlock(options: CompileHtmlBlockOptions): Promise<CompiledHtmlBlock> {
+export async function compileHtmlBlockWithBrowser(options: CompileHtmlBlockOptions): Promise<BrowserCompiledHtmlBlock> {
+  const start = performance.now();
   const hosts = ["fonts.googleapis.com", "fonts.gstatic.com", ...getExtraFontHosts()];
   const urls = [...getCustomFontUrls(), ...(options.fontUrls ?? [])];
-  const maxWidth = options.maxWidth && options.maxWidth > 0 ? options.maxWidth : 1200;
+  const positive = (n: number | undefined): n is number => n != null && Number.isFinite(n) && n > 0;
+  const maxWidth = positive(options.maxWidth) ? Math.max(40, options.maxWidth) : 1200;
   const input = {
     ...options, html: cleanFragment(options.html), maxWidth,
-    width: options.width && options.width > 0 ? Math.min(options.width, maxWidth) : undefined,
+    width: positive(options.width) ? Math.max(40, Math.min(options.width, maxWidth)) : undefined,
+    pageWidth: positive(options.pageWidth) ? Math.max(40, options.pageWidth) : undefined,
+    pageHeight: positive(options.pageHeight) ? Math.max(1, options.pageHeight) : undefined,
     fontUrls: [...new Set(urls.filter(url => allowedFont(url, hosts)))],
   };
-  if (options.disableChromium) return fallback(input, hosts, "Browser layout was disabled. Spacing is approximate.");
-  return enqueue(async () => {
-    clearTimeout(idle);
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 4000);
-    const { signal } = controller;
-    try {
-      return await Promise.race([
-        measure(input, hosts, signal),
-        new Promise<never>((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true })),
-      ]);
-    } catch {
-      return fallback(input, hosts, signal.aborted
-        ? "Browser layout took too long. Spacing is approximate."
-        : "Browser layout was unavailable. Spacing is approximate.");
-    } finally {
-      clearTimeout(timer);
-      idle = setTimeout(() => void closeBlockCompiler(), 300_000).unref();
-    }
-  });
+  const approximate = (message: string) => fallback(input, hosts, `${message} Spacing is approximate.`);
+  let block: Omit<BrowserCompiledHtmlBlock, "elapsedMs">;
+  try {
+    block = options.disableChromium
+      ? approximate("Browser layout was disabled.")
+      : await withBrowserContext(render => measure(input, render), options);
+  } catch (error) {
+    block = approximate(error instanceof BrowserWorkError ? error.message : "Browser layout was unavailable.");
+  }
+  return { ...block, elapsedMs: performance.now() - start };
+}
+
+/** Compatibility projection for the existing strict compiledBlock patch schema. */
+export async function compileHtmlBlock(options: CompileHtmlBlockOptions): Promise<CompiledHtmlBlock> {
+  const { elapsedMs: _elapsedMs, ...block } = await compileHtmlBlockWithBrowser(options);
+  return block;
 }
