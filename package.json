@@ -5,7 +5,8 @@
   "description": "MCP App: Interactive HTML & slide canvas editor",
   "scripts": {
     "dev": "concurrently --raw \"cross-env NODE_ENV=development vite build --watch\" \"tsx watch main.ts\"",
-    "build": "vite build",
+    "build": "vite build && pnpm run build:compiler",
+    "build:compiler": "vite build --config vite.config.block-compiler.ts",
     "start": "tsx main.ts",
     "test": "tsx --test src/*.test.ts"
   },
