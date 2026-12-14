@@ -194,6 +194,15 @@ export type Slide = {
   components: SlideComponent[];
 };
 
+export interface CompiledHtmlBlock {
+  components: SlideComponent[];
+  width: number;
+  height: number;
+  fontUrls?: string[];
+  compiler: "chromium" | "fallback";
+  warnings?: string[];
+}
+
 export type Deck = {
   /** Server-assigned. Every tool call and save is scoped to this id; there is
    *  no global "current deck", so sessions never see each other's work. */
@@ -212,6 +221,7 @@ export type Deck = {
   /** `@import`/`@font-face` CSS the slides' text depends on. Carried along so
    *  the editor and the export wrap text exactly like the original did. */
   fontCss?: string;
+  customFontUrls?: string[];
 };
 
 export function uid(prefix = "id"): string {

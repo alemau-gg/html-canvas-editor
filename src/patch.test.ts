@@ -55,12 +55,12 @@ test("find_replace counts visible matches once, preserves tags, attributes and c
   const markup = '<a href="/old" title="old > old"><b>OLD</b></a> old folder<!--old-->';
   Object.assign(layers(input)[0], { text: "OLD old folder", richHtml: markup });
   layers(input)[1].text = "old";
-  const { deck, results } = applyCanvasPatch(input, [{ op: "find_replace", find: "old", replace: "A&B <x>", wholeWord: true }]);
+  const { deck, results } = applyCanvasPatch(input, [{ op: "find_replace", find: "old", replace: "A&B <x>", wholeWord: true, all: true }]);
   assert.equal(results[0].matches, 3);
   assert.deepEqual(results[0].updated, ["t0", "t1"]);
   assert.equal(layers(deck)[0].richHtml, '<a href="/old" title="old > old"><b>A&amp;B &lt;x&gt;</b></a> A&amp;B &lt;x&gt; folder<!--old-->');
   assert.equal(layers(deck)[0].text, "A&B <x> A&B <x> folder");
-  const regex = applyCanvasPatch(fixture(), [{ op: "find_replace", find: "Revenue ([12])", replace: "Total $1", regex: true, caseSensitive: true }]);
+  const regex = applyCanvasPatch(fixture(), [{ op: "find_replace", find: "Revenue ([12])", replace: "Total $1", regex: true, all: true, caseSensitive: true }]);
   assert.equal(regex.results[0].matches, 2);
   assert.equal(layers(regex.deck)[2].text, "Total 2");
 });
@@ -466,4 +466,151 @@ test("insert_html_block retains safe links, disclosures, tabs, copies and contro
   assert.equal(controls[0]?.value, "b");
   assert.equal(controls[1]?.checked, true);
   assert.equal(controls[3]?.value, "Notes");
+});
+
+function boltonGuide() {
+  const deck = emptyDeck();
+  deck.width = 1000;
+  layers(deck).push(
+    { ...defaultComponent("container", 0, 0), id: "hero", width: 1000, height: 320, background: "#102252" },
+    { ...defaultComponent("text", 40, 30), id: "headline", width: 450, height: 135, text: "Get more out of\nBolton AI Pro.", html: "Get more out of<br><strong>Bolton AI Pro.</strong>" },
+    { ...buttonPreset(), id: "start", x: 280, y: 220, width: 160, background: "#fa0", fontSize: 18, border: "1px solid white" },
+    { ...defaultComponent("container", 500, 30), id: "card", width: 460, height: 270 },
+    { ...defaultComponent("text", 515, 55), id: "next", width: 330, text: "Before you start" },
+    { ...defaultComponent("text", 515, 150), id: "detail", width: 420, text: "paste it into Bolton AI Pro." },
+  );
+  return deck;
+}
+
+test("Bolton guide: edit one formatted heading and fit a style-matched Visit Bolton button beside the row, not over the card", () => {
+  const input = boltonGuide();
+  const result = applyCanvasPatch(input, [
+    { op: "update_element", selector: { role: "heading", text: "Get more out of" }, replaceText: { find: "Bolton AI Pro", replace: "Robin" } },
+    { op: "add_element", id: "visit", kind: "button", text: "Visit Bolton ↗", matchStyleFrom: "start",
+      action: { kind: "link", href: "https://example.org" }, place: { position: "right_of", relativeTo: "start" } },
+  ]);
+  const list = layers(result.deck), visit = list.at(-1)!;
+  assert.equal(list[1].html, "Get more out of<br><strong>Robin.</strong>");
+  assert.equal(list[5].text, "paste it into Bolton AI Pro.");
+  assert.equal(result.replacements?.[0].after, "Get more out of\nRobin.");
+  assert.deepEqual([visit.background, visit.fontSize, visit.border, visit.textAlign, visit.href], ["#fa0", 18, "1px solid white", "center", "https://example.org"]);
+  assert.ok(visit.x + visit.width <= 500 && visit.x >= 0 && visit.y + visit.height <= 320);
+  assert.deepEqual(result.overlaps, []);
+  assert.equal(result.elements.find(e => e.id === "visit")?.x, visit.x);
+  const moved = patch(result.deck, { op: "move_element", id: visit.id, x: 50, y: 220 },
+    { op: "update_element", id: visit.id, dx: 8, dy: 7, w: 150, h: 41, style: { fill: "green", textColor: "white" } });
+  const button = layers(moved).at(-1)!;
+  assert.deepEqual([button.x, button.y, button.width, button.height, button.background, button.color], [58, 227, 150, 41, "green", "white"]);
+});
+
+test("update_element preserves markup on request, including spans, line breaks, emphasis and escaping", () => {
+  const guide = boltonGuide();
+  layers(guide)[1].html = 'Get more out of<br><strong><span style="color:red"><em>Bolton AI Pro.</em></span></strong>';
+  const deck = patch(guide, { op: "update_element", id: "headline", set: { text: "Get more out of\nRobin & Co.", w: 430, h: 105 }, preserveFormatting: true });
+  assert.equal(layers(deck)[1].html, 'Get more out of<br><strong><span style="color:red"><em>Robin &amp; Co.</em></span></strong>');
+  assert.deepEqual([layers(deck)[1].width, layers(deck)[1].height], [430, 105]);
+});
+
+test("move and update translate the entire composite through both group and action peers, with explicit opt-out", () => {
+  const input = fixture(3);
+  layers(input)[0].groupId = "pill";
+  Object.assign(layers(input)[1], { groupId: "pill", interactionId: "action" });
+  layers(input)[2].interactionId = "action";
+  const result = applyCanvasPatch(input, [
+    { op: "move_element", groupId: "pill", x: 100, y: 35 },
+    { op: "update_element", selector: { exactText: "Revenue 1" }, x: 150, y: 130, text: "Go" },
+    { op: "move_element", id: "t2", dx: -10, dy: 5 },
+    { op: "move_element", id: "t0", includeGroup: false, dx: 4 },
+  ]);
+  assert.deepEqual(result.elements.map(c => [c.x, c.y, c.text]), [[144, 35, "Revenue 0"], [140, 135, "Go"], [140, 235, "Revenue 2"]]);
+  assert.deepEqual(result.overlaps, []);
+});
+
+test("find_replace defaults to visible, strictly checks occurrence counts and returns actionable candidates atomically", () => {
+  const guide = boltonGuide();
+  layers(guide).push({ ...layers(guide)[1], id: "closed", groupId: "extra", hidden: true });
+  const before = structuredClone(guide);
+  const find = { op: "find_replace" as const, find: "Bolton", replace: "Robin" };
+  for (const op of [find, { ...find, expectedMatches: 1 }, { ...find, maxMatches: 1 }]) {
+    assert.throws(() => patch(guide, { op: "move_element", id: "headline", dy: 5 }, op), /ops\[1\].*2 matches.*headline.*detail/);
+    assert.deepEqual(guide, before);
+  }
+  const result = applyCanvasPatch(guide, [{ ...find, componentIds: ["headline", "closed"], expectedMatches: 1 },
+    { ...find, region: { x: 520, y: 160, width: 100, height: 40 }, maxMatches: 1 },
+    { ...find, groupId: "extra", visibleOnly: false, expectedMatches: 1 }]);
+  assert.deepEqual(result.matches.map(c => [c.id, c.x, c.y]), [["headline", 40, 30], ["detail", 515, 150], ["closed", 40, 30]]);
+  assert.equal(layers(result.deck)[1].html, "Get more out of<br><strong>Robin AI Pro.</strong>");
+  assert.equal(layers(result.deck).at(-1)?.text, "Get more out of\nRobin AI Pro.");
+});
+
+test("insert_html_block normalizes absolute authored coordinates before applying the requested origin", () => {
+  const result = applyCanvasPatch(emptyDeck(), [{ op: "insert_html_block", x: 340, y: 232, width: 600,
+    html: '<div style="position:absolute;left:340px;top:232px">Visit Bolton ↗</div>' }]);
+  assert.deepEqual(result.elements.map(c => [c.x, c.y]), [[340, 232]]);
+});
+
+test("compiled blocks keep nested groups and internal links independent, merge fonts, and never mutate compiler output", () => {
+  const deck = fixture(1);
+  layers(deck)[0].anchorId = "chapter";
+  deck.customFontUrls = ["https://example.org/a"];
+  const components = layers(fixture(5));
+  components.forEach(c => { c.x += 290; c.y += 232; });
+  components[0].groupId = components[1].groupId = "grp-table-1";
+  components[2].groupId = components[3].groupId = "grp-ctrl-2";
+  components[1].anchorId = "chapter";
+  Object.assign(components[2], { href: "#chapter", interaction: { kind: "scroll", targetAnchor: "chapter" } });
+  const compiledBlock = { components, width: 440, height: 464, compiler: "chromium" as const, fontUrls: ["https://example.org/a", "https://example.org/b"] };
+  const result = applyCanvasPatch(deck, [{ op: "insert_html_block", compiledBlock, x: 340, y: 232, groupId: "outer" }]);
+  const [a, b, c, d, e] = layers(result.deck).slice(1);
+  assert.deepEqual([a.x, a.y], [340, 232]);
+  assert.equal(a.groupId, b.groupId); assert.match(a.groupId!, /^grp-table-/);
+  assert.equal(c.groupId, d.groupId); assert.match(c.groupId!, /^grp-ctrl-/);
+  assert.notEqual(a.groupId, components[0].groupId);
+  assert.equal(e.groupId, "outer");
+  assert.equal(b.anchorId, "chapter-2"); assert.equal(c.href, "#chapter-2");
+  assert.deepEqual(c.interaction, { kind: "scroll", targetAnchor: "chapter-2" });
+  assert.equal(components[2].href, "#chapter");
+  assert.deepEqual(result.deck.customFontUrls, compiledBlock.fontUrls);
+});
+
+test("autoShiftBelow keeps reflow scoped to the inserted column and reports the final shifted positions", () => {
+  const deck = fixture(3);
+  layers(deck)[2].x = 650;
+  const result = applyCanvasPatch(deck, [{ op: "insert_html_block", width: 300, height: 80,
+    html: "<p>New</p>", place: { relativeTo: "t0", position: "below", autoShiftBelow: true } }]);
+  assert.equal(result.elements.find(c => c.text === "New")?.y, 76);
+  assert.equal(result.elements.find(c => c.id === "t1")?.y, 192);
+  assert.equal(layers(result.deck)[2].y, 200);
+  assert.deepEqual(result.overlaps, []);
+});
+
+test("alignment and distribution operate on actual bounds, preserve order and accept explicit gaps", () => {
+  const input = fixture(3);
+  layers(input).forEach((c, i) => Object.assign(c, { x: 20 + 100 * i, width: 50 + 10 * i, groupId: "row" }));
+  const deck = patch(input, { op: "align_elements", groupId: "row", alignment: "middle" },
+    { op: "distribute_elements", ids: ["t2", "t1", "t0"], axis: "horizontal", gap: 8 });
+  assert.deepEqual(layers(deck).map(c => [c.x, c.y]), [[20, 100], [78, 100], [146, 100]]);
+  const vertical = patch(input, { op: "align_elements", ids: ids(input), alignment: "right" },
+    { op: "distribute_elements", ids: ids(input), axis: "vertical" });
+  assert.deepEqual(layers(vertical).map(c => [c.x + c.width, c.y]), [[290, 0], [290, 100], [290, 200]]);
+});
+
+test("final diagnostics reflect explicit overlap, later corrections and deleted elements", () => {
+  const deck = fixture(2);
+  const op = { op: "move_element" as const, id: "t1", place: { relativeTo: "t0", position: "replace" as const } };
+  const result = applyCanvasPatch(deck, [op]);
+  assert.equal(result.overlaps[0].overlapsWith[0].id, "t0");
+  assert.equal(result.overlaps[0].overlapsWith[0].overlapArea, 440 * 64);
+  const corrected = applyCanvasPatch(deck, [op, { op: "update_element", id: "t1", place: { relativeTo: "t0", position: "below" } }]);
+  assert.deepEqual(corrected.overlaps, []);
+  assert.equal(corrected.elements[0].y, 76);
+  assert.deepEqual(applyCanvasPatch(deck, [op, { op: "delete_elements", ids: ["t1"] }]).elements, []);
+});
+
+test("ambiguous selectors and impossible placement roll back with useful candidates", () => {
+  const input = fixture(10);
+  const previous = structuredClone(input);
+  assert.throws(() => patch(input, { op: "update_element", selector: { text: "Revenue" }, text: "New" }), /Found 10 layers.*t0.*t7/);
+  assert.throws(() => patch(input, { op: "add_element", kind: "button", w: 2500, place: { relativeTo: "t0", position: "below" } }), /No clear slot.*t1/);
+  assert.deepEqual(input, previous);
 });
