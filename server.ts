@@ -14,8 +14,10 @@ import { deckToHtml, deckSummary, fileSlug, htmlToDeck } from "./src/html.ts";
 import { PDF_MIME, deckToPdf, htmlToPdf } from "./src/pdf.ts";
 import { PPTX_MIME, deckToPptx } from "./src/pptx.ts";
 import { isPptx, pptxToDeck } from "./src/pptx-import.ts";
-import { applyCanvasPatch, matchesLayer, patchOpsSchema, regionSchema, type Layer } from "./src/patch.ts";
-import { directPatch, patchDescription, patchResult, prepareBlocks, readDescription } from "./src/patch-contract.ts";
+import { applyCanvasPatch, matchesLayer, regionSchema, type Layer } from "./src/patch.ts";
+import { SERVER_INSTRUCTIONS } from "./src/model-guides.ts";
+import { registerModelProtocol, toolHints } from "./src/model-protocol.ts";
+import { parseOperations, patchDescription, patchFailure, patchOpsInput, patchResult, prepareBlocks, readDescription, revisionConflict } from "./src/patch-contract.ts";
 import { hasRole, layerRole, sectionBands } from "./src/canvas-outline.ts";
 import { deckStore } from "./src/store.ts";
 import { componentAction, type CanvasMode, type Deck } from "./src/types.ts";
@@ -499,25 +501,16 @@ export async function readCanvasHtml(baseUrl: string): Promise<string> {
 export function createServer(baseUrl = ""): McpServer {
   const server = new McpServer(
     { name: "html-canvas-editor", version: "1.0.0" },
-    {
-      instructions: [
-        "Interactive HTML & Slide Canvas: a visual editor where users can click to edit text inline, drag, resize, group, and customize both unboxed pages (`mode: \"free\"`) and 16:9 presentation slide decks (`mode: \"slide\"`).",
-        "RULE 1 — OPENING A FILE OR NEW CANVAS: Whenever the user asks to open, view, load, render, or create an HTML or PowerPoint file/document/page/deck in the canvas (and no canvas widget is open yet in this conversation), ALWAYS call `open_slide_canvas` FIRST. Never call `read_canvas`, `patch_canvas` or `update_canvas` before `open_slide_canvas` has opened a canvas.",
-        `RULE 2 — FOLLOW-UP EDITS: ${directPatch} Reserve update_canvas for whole-document replacement or importing another file.`,
-        "RULE 3 — CHOOSING `mode`: You are free to pick `mode: \"free\"` (Page view: reports, dashboards, one-pagers, docs, tables, arbitrary web layouts) or `mode: \"slide\"` (Slide view: 16:9 presentations, pitch decks, multi-slide decks, full-screen presenter mode), or omit `mode` to auto-detect from the file/markup (`.pptx` and slide markup open in `\"slide\"` mode; general HTML pages open in `\"free\"` mode). You can also switch modes anytime via the `update_deck` operation in `patch_canvas`.",
-        "If the user attached an .html or .pptx file, pass it in the `file` parameter of `open_slide_canvas` directly; never paste a file path into `html`.",
-        "Only call `export_slides_html`, `export_slides_pptx`, or `export_slides_pdf` when the user asks for a file download or PDF export. PDF files cannot be imported as input (.html or .pptx only). Do not call `save_deck`; the canvas UI uses it internally.",
-      ].join(" "),
-    },
+    { instructions: SERVER_INSTRUCTIONS },
   );
 
   registerAppTool(
     server,
     "open_slide_canvas",
     {
-      title: "Open HTML / slide canvas",
+      ...toolHints("Open HTML / slide canvas", "write", true),
       description: [
-        "CALL THIS FIRST whenever the user asks to open, load, view, render, or edit an HTML file, PowerPoint (.pptx), document, report, dashboard, or slide deck in the visual canvas editor.",
+        "Open a new canvas for an attached file or newly authored content. Do not reopen an active canvas to edit it.",
         "Choose `mode: \"free\"` (Page view) for reports, dashboards, one-pagers, and general HTML, or `mode: \"slide\"` (Slide view) for 16:9 presentations and pitch decks — or omit `mode` to auto-detect from the content.",
         "If the user attached an .html or .pptx file, pass it in `file`. Use `html` only for raw HTML markup. Once opened, use `patch_canvas` for follow-up changes to the same `deckId`.",
       ].join(" "),
@@ -588,7 +581,7 @@ export function createServer(baseUrl = ""): McpServer {
   server.registerTool(
     "read_canvas",
     {
-      title: "Inspect an open canvas",
+      ...toolHints("Inspect an open canvas", "read"),
       description: readDescription,
       inputSchema: readSchema,
     },
@@ -602,20 +595,22 @@ export function createServer(baseUrl = ""): McpServer {
   server.registerTool(
     "patch_canvas",
     {
-      title: "Edit an open canvas in place",
+      ...toolHints("Edit an open canvas in place", "write", true),
       description: patchDescription,
       inputSchema: {
         deckId: deckIdSchema.min(1).max(64).optional().describe("Defaults to the latest canvas"),
         expectedRevision: z.int().nonnegative().optional(),
-        ops: patchOpsSchema,
+        ops: patchOpsInput,
       },
     },
-    async ({ deckId, expectedRevision, ops }) => {
+    async ({ deckId, expectedRevision, ops: raw }) => {
       const current = deckId ? deckStore.get(deckId) : deckStore.latest();
       if (!current) return deckId ? unknownDeck(deckId) : errorResult("No active canvas. Call open_slide_canvas first.");
       const expected = expectedRevision ?? current.revision;
-      const conflict = (revision?: number) => errorResult(`Revision conflict: current revision ${revision}, expected ${expected}. Refresh stale state with read_canvas and retry.`);
-      if (current.revision !== expected) return conflict(current.revision);
+      if (current.revision !== expected) return revisionConflict(current, expected);
+      const parsed = parseOperations(current, raw);
+      if (parsed.error) return parsed.error;
+      const ops = parsed.ops;
       try {
         let latest = current;
         if (ops.some(op => op.op === "insert_html_block" && !op.compiledBlock)) {
@@ -623,14 +618,14 @@ export function createServer(baseUrl = ""): McpServer {
           // Pin even implicit latest-canvas calls to the original id and revision.
           const fresh = deckStore.get(current.id!);
           if (!fresh) return unknownDeck(current.id!);
-          if (fresh.revision !== expected) return conflict(fresh.revision);
+          if (fresh.revision !== expected) return revisionConflict(fresh, expected);
           latest = fresh;
         }
         // No await between the revision check and the single save/notification.
         const patch = applyCanvasPatch(latest, ops);
         return patchResult(deckStore.save(patch.deck, "agent"), patch);
       } catch (e) {
-        return errorResult((e instanceof Error ? e.message : String(e)).slice(0, 1200));
+        return patchFailure(current, ops, e);
       }
     },
   );
@@ -638,7 +633,7 @@ export function createServer(baseUrl = ""): McpServer {
   server.registerTool(
     "update_canvas",
     {
-      title: "Replace an open canvas",
+      ...toolHints("Replace an open canvas", "write", true),
       description: "Only for full-document replacement or importing another file into the same canvas. For targeted edits, use patch_canvas to preserve the user's changes.",
       inputSchema: {
         deckId: deckIdSchema.optional().describe("Deck id of the open canvas to update. Omit to update the most recently active canvas."),
@@ -706,7 +701,7 @@ export function createServer(baseUrl = ""): McpServer {
   server.registerTool(
     "export_slides_html",
     {
-      title: "Export slides as HTML",
+      ...toolHints("Export slides as HTML", "export"),
       description: [
         "Return the deck as presentable, self-contained HTML. Use only when the user asks for the HTML, the file, or a download.",
         "The result includes a resource link; read it to hand the user the file as an attachment.",
@@ -759,7 +754,7 @@ export function createServer(baseUrl = ""): McpServer {
   server.registerTool(
     "export_slides_pptx",
     {
-      title: "Export slides as PowerPoint",
+      ...toolHints("Export slides as PowerPoint", "export", true),
       description: [
         "Return the deck as a .pptx with native, editable shapes (text boxes, pictures, rectangles) and the entrance animations as PowerPoint animations.",
         "Use only when the user asks for PowerPoint / pptx. The result includes a resource link; read it to hand the user the file as an attachment.",
@@ -810,7 +805,7 @@ export function createServer(baseUrl = ""): McpServer {
   server.registerTool(
     "export_slides_pdf",
     {
-      title: "Export slides or HTML as PDF",
+      ...toolHints("Export slides or HTML as PDF", "export", true),
       description: [
         "Render an open canvas deck (by `deckId`) or raw HTML / attached `.html` (directly, without creating a canvas deck) as a print-ready PDF using headless Chromium.",
         "Preserves declared page sizes (e.g. A4 portrait/landscape or 16:9 slides), backgrounds, and embedded fonts. Read the returned resource link to attach the .pdf file.",
@@ -945,13 +940,14 @@ export function createServer(baseUrl = ""): McpServer {
     server,
     "save_deck",
     {
-      title: "Save deck (internal)",
+      ...toolHints("Save deck (internal)", "write"),
       description: "Internal: the canvas UI persists its edits with this. Do not call it yourself.",
       inputSchema: { deck: deckSchema },
-      _meta: { ui: { visibility: ["app"] } },
+      _meta: { ui: { resourceUri: CANVAS_URI, visibility: ["app"] } },
     },
     async ({ deck }) => deckResult(deckStore.save(deck as Deck, "user"), "Saved.", baseUrl),
   );
 
+  registerModelProtocol(server);
   return server;
 }

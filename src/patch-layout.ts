@@ -56,7 +56,8 @@ export function describeLayer(c: SlideComponent) {
 }
 export class TargetError extends Error {
   candidates: ReturnType<typeof describeLayer>[];
-  constructor(message: string, matches: SlideComponent[]) {
+  opIndex = 0;
+  constructor(message: string, readonly matches: SlideComponent[], readonly query = "", readonly matchCount?: number) {
     const candidates = matches.slice(0, 8).map(describeLayer);
     super(`${message} Candidates: ${JSON.stringify(candidates)}`);
     this.candidates = candidates;
@@ -76,7 +77,7 @@ export function resolveSelector(slides: Slide[], selector: ElementSelector, id?:
     return (!selector.text || text.includes(comparable(selector.text)))
       && (selector.exactText === undefined || text === comparable(selector.exactText));
   }));
-  if (matches.length !== 1) throw new TargetError(`Found ${matches.length} layers. Check the id or narrow by slideIndex, groupId or region.`, matches);
+  if (matches.length !== 1) throw new TargetError(`Found ${matches.length} layers. Check the id or narrow by slideIndex, groupId or region.`, matches, id ?? selector.exactText ?? selector.text ?? selector.groupId);
   return matches[0];
 }
 
@@ -184,7 +185,7 @@ export function resolvePlacement(slide: Slide, size: Pick<Bounds, "width" | "hei
   const { relativeTo, position, align = "start", gap = 12 } = place;
   const refs = (Array.isArray(relativeTo) ? relativeTo : [relativeTo]).flatMap(key => {
     const matches = slide.components.filter(c => c.id === key || c.groupId === key);
-    if (!matches.length) throw new TargetError(`Unknown anchor '${key}'. Check the layer or group id on this slide.`, []);
+    if (!matches.length) throw new TargetError(`Unknown anchor '${key}'. Check the layer or group id on this slide.`, [], key);
     return matches;
   });
   const anchor = bounds(refs);

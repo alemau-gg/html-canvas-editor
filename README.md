@@ -128,13 +128,20 @@ The server starts on `http://localhost:8788`:
 | `export_slides_pptx` | No | Export `deckId` as a native, editable `.pptx` PowerPoint file and return a `resource_link` (`file:///slides/<deckId>.pptx`). |
 | `export_slides_pdf` | No | Render `deckId` (or direct `html` / attached `.html`) as a print-ready `.pdf` via headless Chromium and return a `resource_link` (`file:///slides/<deckId>.pdf`). |
 | `save_deck` | App-only | Internal fallback save tool (`_meta.ui.visibility: ["app"]`) used by the canvas UI when direct HTTP `PUT` is unavailable. |
+| `get_canvas_guide` | No | Optional fallback for hosts without resources; request `editing`, `html-authoring` or `interactive-widgets`. |
 
 ### Resources
 
+- `canvas://guide/editing`, `canvas://guide/html-authoring`, `canvas://guide/interactive-widgets` — assistant playbooks, available on demand.
+- `canvas://deck/{deckId}/outline` — compact live revision, page dimensions, sections, landmarks, controls and custom fonts.
 - `ui://html-canvas/editor.html` — The single-file bundled interactive editor UI served to the MCP host.
 - `file:///slides/{deckId}.html` — Downloadable HTML file resource.
 - `file:///slides/{deckId}.pptx` — Downloadable PowerPoint `.pptx` resource.
 - `file:///slides/{deckId}.pdf` — Downloadable PDF file resource.
+
+### Prompts and companion skill
+
+Hosts can request `create_html_page`, `create_slide_deck`, `add_interactive_widget` or `polish_canvas_layout`. The [companion skill](skills/html-canvas-editor/SKILL.md) bundles the same recipes. After editing `src/model-guides.ts`, run `pnpm exec tsx scripts/sync-canvas-guides.ts` and commit both generated references.
 
 ---
 

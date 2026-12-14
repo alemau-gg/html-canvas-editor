@@ -212,7 +212,7 @@ function requireIds(layers: SlideComponent[], requested?: string[]) {
   if (!requested) return;
   const available = new Set(layers.map(c => c.id));
   for (const key of requested) {
-    check(available.has(key), `Unknown or repeated layer id '${key}'. Check slideIndex and read_canvas first.`);
+    if (!available.has(key)) throw new TargetError(`Unknown or repeated layer id '${key}'. Check slideIndex.`, [], key);
     available.delete(key);
   }
 }
@@ -389,7 +389,7 @@ function replaceText(layers: Layer[], op: Op<"find_replace">, replacements: Repl
   }
   const ambiguous = !op.all && op.expectedMatches === undefined && op.maxMatches === undefined && changes.length > 1;
   if (ambiguous || op.expectedMatches !== undefined && matches !== op.expectedMatches || op.maxMatches !== undefined && matches > op.maxMatches) {
-    throw new TargetError(`Found ${matches} matches across ${changes.length} layers. Narrow componentIds, groupId or region, check expectedMatches/maxMatches or pass all:true.`, changes.map(change => change.c));
+    throw new TargetError(`Found ${matches} matches across ${changes.length} layers. Narrow componentIds, groupId or region, check expectedMatches/maxMatches or pass all:true.`, changes.map(change => change.c), op.find, matches);
   }
   for (const { c, before, after, html } of changes) {
     if (op.preserveFormatting === false && c.type === "text") edit(c, { text: after });
@@ -458,6 +458,7 @@ function newTable(key: string, props: NonNullable<Changes>) {
 function tableInfo(slide: Slide, key: string) {
   const group = slide.components.find(c => c.id === key)?.groupId ?? key;
   const members = slide.components.filter(c => c.groupId === group);
+  if (!members.length) throw new TargetError(`Unknown table '${key}'; use its groupId or a cell id`, [], key);
   const cells = members.filter(c => c.type === "text" || c.type === "input");
   const info = analyzeTableMembers(cells);
   check(info && (group.startsWith("grp-table") || members.some(c => /^Table\b/.test(c.name))
@@ -703,7 +704,7 @@ function moveElement(deck: Deck, op: Op<"move_element">) {
   if (op.groupId) {
     check(!op.selector && !op.id, "Supply only one of groupId, selector or id");
     const pages = deck.slides.filter((s, i) => (op.slideIndex == null || i === op.slideIndex) && s.components.some(c => c.groupId === op.groupId));
-    check(pages.length === 1, "Unknown or ambiguous groupId; check slideIndex");
+    if (pages.length !== 1) throw new TargetError("Unknown or ambiguous groupId; check slideIndex", [], op.groupId);
     slide = pages[0];
     peers = peerSets(slide.components).find(group => group.some(c => c.groupId === op.groupId))!;
     origin = bounds(peers);
@@ -869,6 +870,10 @@ function applyOne(deck: Deck, op: PatchOp, replacements: Replacement[]): Omit<Pa
   }
 }
 
+export class PatchOperationError extends Error {
+  constructor(message: string, readonly opIndex: number) { super(message); }
+}
+
 /** Pure transaction: the caller saves once, only after every operation succeeds. */
 export function applyCanvasPatch(deck: Deck, ops: PatchOp[]): PatchResult {
   const replacements: Replacement[] = [];
@@ -880,8 +885,8 @@ export function applyCanvasPatch(deck: Deck, ops: PatchOp[]): PatchResult {
       return { op: op.op, ...applyOne(patched, op, replacements) };
     } catch (e) {
       const msg = `ops[${i}] ${op.op}: ${e instanceof Error ? e.message : String(e)}`;
-      if (e instanceof TargetError) { e.message = msg; throw e; }
-      throw new Error(msg);
+      if (e instanceof TargetError) { e.message = msg; e.opIndex = i; throw e; }
+      throw new PatchOperationError(msg, i);
     }
   });
   if (validated.some(op => ("set" in op && op.set?.fontFamily) || (op.op === "add_element" || op.op === "insert_html_block" || op.op === "update_element" && op.style?.fontFamily))) {

@@ -274,7 +274,7 @@ function isInlineFormattingElement(child: Element): boolean {
   if (isInsideClosedDetails(child)) return false;
   const tag = child.tagName.toUpperCase();
   if (tag === "BR" || tag === "WBR") return true;
-  if (!INLINE_FORMATTING_TAGS.has(tag) || child.matches("[role=tab],[data-tab],[role=button],[data-toggle],[data-href],[data-copy],[onclick]") || inertHandlers.has(child)) return false;
+  if (!INLINE_FORMATTING_TAGS.has(tag) || child.matches("[role=tab],[data-tab],[data-tab-target],[role=button],[data-toggle],[data-href],[data-copy],[onclick]") || inertHandlers.has(child)) return false;
   if (child.getAttribute("data-slot") || child.getAttribute("data-component")) return false;
   const style = computedStyleOf(child);
   const disp = style.display;
@@ -1182,7 +1182,7 @@ function inspectActions(root: Element) {
     if (
       !inertHandlers.has(el) &&
       !el.matches(
-        "a[href],button,summary,[role=button],[role=tab],[data-tab]," +
+        "a[href],button,summary,[role=button],[role=tab],[data-tab],[data-tab-target]," +
           "[data-copy],[data-clipboard-text],[data-href],[data-toggle],[aria-controls],[aria-expanded],[data-target],[onclick],input",
       )
     )

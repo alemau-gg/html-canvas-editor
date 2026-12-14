@@ -187,9 +187,11 @@ async function syncModelContext(deck: Deck) {
   try {
     const context = liveCanvasContext(deck, editor.slideIndex, editor.selectedIds);
     await app.updateModelContext({
-      content: [{ type: "text", text: `Active canvas: ${JSON.stringify(context)}\n` +
-        "Use patch_canvas directly in one call with deckId, expectedRevision=revision and ops. " +
-        "Use read_canvas only for unlisted targets or full copy. Do not open a duplicate canvas." }],
+      content: [{ type: "text", text: `Active canvas: ${JSON.stringify({
+        deckId: context.deckId, revision: context.revision, mode: context.mode, page: context.page,
+        activeSlideIndex: context.activeSlideIndex, slideCount: context.slideCount, selected: context.selected,
+        sections: context.sections.slice(0, 6), landmarks: context.landmarks.slice(0, 12),
+      })}\n${context.hint}` }],
       structuredContent: context,
     });
   } catch {

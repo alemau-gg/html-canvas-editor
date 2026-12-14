@@ -158,6 +158,13 @@ test("warm Chromium → MCP → hosted editor: rich layers, live context and pre
   const context = await page.evaluate(() => Reflect.get(window, "context"));
   assert.equal(context.deckId, id);
   assert.equal(context.width, guide.width);
+  assert.deepEqual(context.page, { width: guide.width, height: guide.height });
+  assert.equal(context.activeSlideIndex, 0);
+  assert.equal(context.slideCount, 1);
+  assert.equal(context.selected[0].id, "headline");
+  assert.equal(context.selected[0].bounds.x, 40);
+  assert.match(context.selected[0].text, /Bolton AI Pro/);
+  assert.match(context.hint, /expectedRevision=1/);
   assert.equal(context.landmarks[0].id, "headline");
   assert.equal(context.landmarks[0].x, 40);
   const start = performance.now();

@@ -1,6 +1,10 @@
 import { compileHtmlBlock } from "./block-compiler.ts";
-import type { PatchOp, PatchResult } from "./patch.ts";
-import { slideSize, type Deck } from "./types.ts";
+import { z } from "zod/v4";
+import { OP_EXAMPLES } from "./model-guides.ts";
+import { PatchOperationError, patchOpsSchema, type PatchOp, type PatchResult } from "./patch.ts";
+import { TargetError, hiddenByInteraction, layerText } from "./patch-layout.ts";
+import { landmark } from "./canvas-outline.ts";
+import { slideSize, type Deck, type SlideComponent } from "./types.ts";
 
 export const directPatch = "When live context gives deckId, revision and target IDs/bounds, call patch_canvas directly in one call with expectedRevision=revision. Use read_canvas only for missing/off-screen targets, full copy or stale state.";
 export const readDescription = `${directPatch} Inspect a paginated index with exact bounds and section bands, e.g. {"deckId":"…","nearComponentId":"cta","role":"heading"} or {"region":{"minY":300,"maxY":600}}. Use {"componentIds":["title"]} for full properties. includeDeck is for editor recovery only.`;
@@ -17,7 +21,7 @@ export const patchDescription = [
 /** Project only page sizes through earlier slide ops, never mutate the stored deck. */
 export async function prepareBlocks(deck: Deck, ops: PatchOp[]) {
   let sizes = deck.slides.map(slide => slideSize(deck, slide));
-  for (const op of ops) {
+  for (const [opIndex, op] of ops.entries()) {
     const i = "slideIndex" in op ? op.slideIndex ?? 0 : 0;
     switch (op.op) {
       case "add_slide": sizes.splice(op.index ?? sizes.length, 0, {
@@ -30,7 +34,7 @@ export async function prepareBlocks(deck: Deck, ops: PatchOp[]) {
       case "reorder_slides": sizes = op.order.map(n => sizes[n]); break;
       case "insert_html_block": {
         if (op.compiledBlock) break;
-        if (!op.html?.trim() || !sizes[i]) throw new Error(`Provide a nonempty fragment and valid slideIndex (received ${i}).`);
+        if (!op.html?.trim() || !sizes[i]) throw new PatchOperationError(`Provide a nonempty fragment and valid slideIndex (received ${i}).`, opIndex);
         const { width, height } = sizes[i];
         const maxWidth = Math.min(op.maxWidth ?? width, width);
         if (op.width) op.width = Math.min(op.width, maxWidth);
@@ -81,4 +85,96 @@ export function patchResult(deck: Deck, patch: PatchResult) {
     first && (suggestion ? `Try moving ${first.id.slice(0, 80)} to (${suggestion.x}, ${suggestion.y}).` : "Make room with shift_region."),
     truncated && "Large lists shortened; inspect individual layers with read_canvas."].filter(Boolean).join(" ");
   return { content: [{ type: "text" as const, text }], structuredContent };
+}
+
+// Publish the full canonical schema, but perform validation inside the handler:
+// the SDK's automatic rejection returns text only and loses the attempted op.
+const { $schema, ...opsJson } = z.toJSONSchema(patchOpsSchema, { target: "draft-7", io: "input" });
+export const patchOpsInput = z.unknown().meta(opsJson);
+
+function failure(deck: Deck, code: string, message: string, retryHint: string, extra: Record<string, unknown> = {}) {
+  const structuredContent = { code, deckId: deck.id, currentRevision: deck.revision ?? 1,
+    message: message.slice(0, 600), retryHint, ...extra };
+  // Text-only hosts also need enough information to correct the request.
+  return { isError: true, structuredContent, content: [{ type: "text" as const, text: JSON.stringify(structuredContent) }] };
+}
+
+export function revisionConflict(deck: Deck, expected?: number) {
+  return failure(deck, "revision_conflict", `Revision conflict: current revision ${deck.revision}, expected ${expected}.`,
+    `Check changed targets with read_canvas. Reconcile edits, then retry patch_canvas with deckId=${deck.id} and expectedRevision=${deck.revision}.`);
+}
+
+function invalidOperation(deck: Deck, index: number, name: unknown, message: string) {
+  const example = OP_EXAMPLES.find(op => op.op === name) ?? OP_EXAMPLES[0];
+  return failure(deck, "invalid_operation", message, `Correct ops[${index}] using the example and real IDs. Retry the full batch.`,
+    { opIndex: index, example });
+}
+
+export function parseOperations(deck: Deck, raw: unknown) {
+  const parsed = patchOpsSchema.safeParse(raw);
+  if (parsed.success) return { ops: parsed.data };
+  const issue = parsed.error.issues[0];
+  const index = typeof issue.path[0] === "number" ? issue.path[0] : 0;
+  return { error: invalidOperation(deck, index, Array.isArray(raw) ? raw[index]?.op : undefined,
+    `ops.${issue.path.join(".")}: ${issue.message}`) };
+}
+
+// Bounded bigram similarity handles typos in IDs as well as partial labels.
+function closest(layers: SlideComponent[], query: string) {
+  const normalize = (s: string) => s.slice(0, 120).toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
+  const pairs = (s: string) => new Set(Array.from(s, (_, i) => s.slice(i, i + 2)));
+  const key = normalize(query);
+  if (!key) return layers.slice(0, 5);
+  const wanted = pairs(key);
+  const score = (value = "") => {
+    const text = normalize(value);
+    if (text === key) return 2;
+    if (text.includes(key)) return 1 + key.length / text.length;
+    const tokens = pairs(text);
+    let common = 0;
+    for (const token of tokens) if (wanted.has(token)) common++;
+    return 2 * common / (wanted.size + tokens.size);
+  };
+  return layers.map(c => ({ c, score: Math.max(score(c.id), score(c.groupId), score(c.anchorId), score(c.name), score(c.text)) }))
+    .sort((a, b) => b.score - a.score).slice(0, 5).map(item => item.c);
+}
+
+function candidate(c: SlideComponent) {
+  const { id, kind, label, groupId, x, y, w, h } = landmark(c);
+  return { id, kind, label, groupId, bounds: { x, y, w, h }, visible: !hiddenByInteraction(c) };
+}
+
+export function patchFailure(deck: Deck, ops: PatchOp[], error: unknown) {
+  const index = error instanceof TargetError || error instanceof PatchOperationError ? error.opIndex : 0;
+  const op = ops[index];
+  const message = error instanceof Error ? error.message.split(" Candidates: ")[0] : String(error);
+  if (!(error instanceof TargetError)) return invalidOperation(deck, index, op.op, message);
+  if (error.matchCount !== undefined) {
+    const matches = [];
+    let room = 14_000;
+    for (const layer of error.matches) {
+      const text = layerText(layer);
+      const offset = Math.max(0, text.toLowerCase().indexOf(error.query.toLowerCase()) - 25);
+      const match = { ...candidate(layer), snippet: text.slice(offset, offset + 96) };
+      room -= bytes(match) + 1;
+      if (room < 0) break;
+      matches.push(match);
+    }
+    return failure(deck, "match_count_mismatch", message,
+      "Scope componentIds to the intended matches. Correct expectedMatches or remove count limits and set all:true only if every match is intended.",
+      { opIndex: index, matchCount: error.matchCount, matches, truncated: matches.length < error.matches.length });
+  }
+  const slideIndex = ("slideIndex" in op ? op.slideIndex : undefined) ?? ("selector" in op ? op.selector?.slideIndex : undefined) ?? 0;
+  const layers = deck.slides[slideIndex]?.components ?? [];
+  const ids = new Set(layers.map(c => c.id));
+  const local = error.matches.filter(c => ids.has(c.id));
+  const candidates = closest(local.length ? local : layers, error.query).map(candidate);
+  if (message.includes("No clear slot")) {
+    return failure(deck, "placement_conflict", message,
+      "Use the suggested position, reduce the size, or place below the anchor with autoShiftBelow:true.",
+      { opIndex: index, slideIndex, candidates });
+  }
+  return failure(deck, "target_error", message,
+    "Choose the intended candidate by label and bounds. Use its exact ID for the target, matchStyleFrom or place.relativeTo. Check slideIndex if missing.",
+    { opIndex: index, slideIndex, candidates });
 }
