@@ -1,11 +1,16 @@
 import { App } from "@modelcontextprotocol/ext-apps";
+import type { CanvasViewport, LayoutState } from "./canvas-outline.ts";
 import { SlideEditor } from "./editor.ts";
+import { needsFlatten } from "./flatten.ts";
 import { getCustomFontUrls } from "./fonts.ts";
 import {
+  HttpRevisionConflictError,
   createInitialEditorDeck,
-  liveCanvasContext,
   deckIdFromToolResult,
   deckUrlFromToolResult,
+  diffDirtyComponentIds,
+  formatCanvasContextText,
+  liveCanvasContext,
   resolveHostedDeckFromToolResult,
   saveHostedDeck,
   type ToolResultLike,
@@ -98,6 +103,9 @@ hostedStartBlankBtn?.addEventListener("click", () => {
   const blank = emptyDeck("Untitled page");
   blank.mode = "free";
   blank.slides = [emptySlide("Page 1")];
+  layoutState = "ready";
+  dirtyComponentIds.clear();
+  lastSyncedDeck = cloneDeckWithoutRawHtml(blank);
   editor.setDeck(blank, "Blank page");
 });
 
@@ -173,25 +181,67 @@ function setStatus(text: string) {
   editor.render();
 }
 
-let selectionTimer: number | undefined;
-if (!standalone) editor.onSelectionChange = () => {
-  window.clearTimeout(selectionTimer);
-  selectionTimer = window.setTimeout(() => {
-    if (!inflight && autosave === undefined) void syncModelContext(editor.deck);
-  }, 120);
-};
+function cloneDeckWithoutRawHtml(deck: Deck): Deck {
+  const { rawHtml: _rawHtml, ...rest } = deck;
+  return structuredClone(rest as Deck);
+}
 
-async function syncModelContext(deck: Deck) {
+function readEditorViewport(): CanvasViewport | undefined {
+  try {
+    return editor.getVisibleViewportInSlideCoords();
+  } catch {
+    return undefined;
+  }
+}
+
+let selectionTimer: number | undefined;
+let viewportTimer: number | undefined;
+let layoutState: LayoutState = "ready";
+let lastContextViewport: CanvasViewport | null = null;
+
+if (!standalone) {
+  editor.onSelectionChange = () => {
+    window.clearTimeout(selectionTimer);
+    selectionTimer = window.setTimeout(() => {
+      if (!inflight && autosave === undefined && layoutState === "ready") {
+        void syncModelContext(editor.deck, "ready");
+      }
+    }, 120);
+  };
+
+  editor.onViewportChange = () => {
+    window.clearTimeout(viewportTimer);
+    viewportTimer = window.setTimeout(() => {
+      if (!hostConnected || !hostedDeckLoaded || layoutState !== "ready") return;
+      if (inflight || autosave !== undefined) return;
+      const next = readEditorViewport();
+      if (!next) return;
+      if (
+        !lastContextViewport ||
+        Math.abs(next.yStart - lastContextViewport.yStart) >= 60 ||
+        Math.abs(next.yEnd - lastContextViewport.yEnd) >= 60
+      ) {
+        void syncModelContext(editor.deck, "ready");
+      }
+    }, 250);
+  };
+}
+
+async function syncModelContext(deck: Deck, explicitState?: LayoutState) {
   if (standalone || !hostConnected || !deck.id) return;
   window.clearTimeout(selectionTimer);
+  window.clearTimeout(viewportTimer);
+  const effectiveState: LayoutState =
+    explicitState ?? (needsFlatten(deck) || editor.isFlattening ? "provisional" : layoutState);
   try {
-    const context = liveCanvasContext(deck, editor.slideIndex, editor.selectedIds);
+    const viewport = readEditorViewport();
+    const context = liveCanvasContext(deck, editor.slideIndex, editor.selectedIds, {
+      viewport,
+      layoutState: effectiveState,
+    });
+    if (viewport) lastContextViewport = viewport;
     await app.updateModelContext({
-      content: [{ type: "text", text: `Active canvas: ${JSON.stringify({
-        deckId: context.deckId, revision: context.revision, mode: context.mode, page: context.page,
-        activeSlideIndex: context.activeSlideIndex, slideCount: context.slideCount, selected: context.selected,
-        sections: context.sections.slice(0, 6), landmarks: context.landmarks.slice(0, 12),
-      })}\n${context.hint}` }],
+      content: [{ type: "text", text: formatCanvasContextText(context) }],
       structuredContent: context,
     });
   } catch {
@@ -200,8 +250,8 @@ async function syncModelContext(deck: Deck) {
 }
 
 /**
- * Live subscription to server-side deck updates (`update_canvas` or in-place
- * `open_slide_canvas`). Uses Server-Sent Events on `/api/decks/:id/events`
+ * Live subscription to server-side deck updates (`update_canvas`, `patch_canvas`,
+ * or in-place `open_slide_canvas`). Uses Server-Sent Events on `/api/decks/:id/events`
  * with a lightweight poll fallback if SSE is blocked or disconnects.
  */
 let activeStreamId: string | null = null;
@@ -209,15 +259,31 @@ let eventSource: EventSource | null = null;
 let pollTimer: number | undefined;
 let lastSyncedRevision = 0;
 let lastSyncedUpdatedAt = "";
+let lastSyncedDeck: Deck | null = null;
+let dirtyComponentIds = new Set<string>();
 let pendingRemoteDeck: Deck | null = null;
 
-function recordDeckVersion(deck: Deck) {
-  if (typeof deck.revision === "number" && deck.revision > lastSyncedRevision) {
+function recordDeckVersion(deck: Deck, options?: { syncSnapshot?: boolean }) {
+  if (typeof deck.revision === "number" && deck.revision >= lastSyncedRevision) {
     lastSyncedRevision = deck.revision;
   }
   if (deck.updatedAt && deck.updatedAt > lastSyncedUpdatedAt) {
     lastSyncedUpdatedAt = deck.updatedAt;
   }
+  if (options?.syncSnapshot !== false && deck.slides?.length) {
+    lastSyncedDeck = cloneDeckWithoutRawHtml(deck);
+  }
+}
+
+function scheduleAutosave(delayMs = 800) {
+  window.clearTimeout(autosave);
+  autosave = window.setTimeout(() => {
+    autosave = undefined;
+    const run = standalone ? saveStandalone() : saveHosted();
+    void run.catch(() => {
+      /* surfaced on explicit Save */
+    });
+  }, delayMs);
 }
 
 function applyRemoteDeck(incoming: Deck) {
@@ -225,12 +291,28 @@ function applyRemoteDeck(incoming: Deck) {
   window.clearTimeout(hostedWaitTimer);
   hostedWaitTimer = undefined;
   hideHostedOverlay();
-  recordDeckVersion(incoming);
-  window.clearTimeout(autosave);
-  autosave = undefined;
+
+  const hasLocalUnsaved = autosave !== undefined || dirtyComponentIds.size > 0;
   const label = incoming.source === "agent" ? "Updated by assistant" : "Synced";
-  editor.setDeck(incoming, label);
-  void syncModelContext(incoming);
+  const merged = editor.applyRemoteDeck(incoming, {
+    baseDeck: lastSyncedDeck,
+    dirtyComponentIds: hasLocalUnsaved ? dirtyComponentIds : undefined,
+    status: label,
+  });
+
+  recordDeckVersion(incoming);
+  layoutState = needsFlatten(editor.deck) ? "provisional" : "ready";
+
+  if (merged.hasPreservedLocalChanges) {
+    dirtyComponentIds = new Set(merged.preservedLocalIds);
+    scheduleAutosave(800);
+  } else {
+    dirtyComponentIds.clear();
+    window.clearTimeout(autosave);
+    autosave = undefined;
+  }
+
+  void syncModelContext(editor.deck, layoutState);
 }
 
 async function fetchDeckById(deckId: string, deckUrl?: string): Promise<Deck | null> {
@@ -266,10 +348,14 @@ async function fetchAndApplyIfNewer(deckId: string) {
       remoteRev > lastSyncedRevision ||
       (remoteRev === lastSyncedRevision && remote.updatedAt > lastSyncedUpdatedAt && remote.source === "agent");
     if (!isNewer) return;
-    if (inflight || autosave !== undefined) {
+    if (inflight) {
       if (remote.source === "agent") {
         pendingRemoteDeck = remote;
       }
+      return;
+    }
+    if (autosave !== undefined && remote.source !== "agent") {
+      recordDeckVersion(remote, { syncSnapshot: false });
       return;
     }
     applyRemoteDeck(remote);
@@ -283,6 +369,8 @@ function watchDeck(deck: Deck) {
   if (deckId && activeStreamId && deckId !== activeStreamId) {
     lastSyncedRevision = 0;
     lastSyncedUpdatedAt = "";
+    lastSyncedDeck = null;
+    dirtyComponentIds.clear();
   }
   recordDeckVersion(deck);
   if (!deckId || !serverBase) return;
@@ -337,7 +425,7 @@ function watchDeck(deck: Deck) {
 
           if (payload.deck) {
             if ((inflight || autosave !== undefined) && payload.source !== "agent") {
-              recordDeckVersion(payload.deck);
+              recordDeckVersion(payload.deck, { syncSnapshot: false });
               return;
             }
             if (inflight) {
@@ -394,40 +482,61 @@ async function loadStandalone() {
   }
   if (!deck) deck = await createStandaloneDeck({ sample: true });
   rememberDeckId(deck.id!);
+  dirtyComponentIds.clear();
+  recordDeckVersion(deck);
   editor.setDeck(deck, deckSummary(deck));
   watchDeck(deck);
 }
 
 /** What we send over the wire: the raw import is only needed until flattened. */
-function deckForSave(): Deck {
-  const { rawHtml: _rawHtml, ...deck } = editor.getDeck();
+function deckForSave(sourceDeck?: Deck): Deck {
+  const { rawHtml: _rawHtml, ...deck } = sourceDeck ?? editor.getDeck();
   return deck as Deck;
 }
 
 /**
- * Write the deck straight to our server (no host in between).
+ * Write the deck straight to our server (no host in between) with optimistic
+ * revision locking (`expectedRevision` + `If-Match`).
  *
  * Saves are serialised: one request in flight, the newest deck queued behind
- * it. Two overlapping PUTs of a multi-megabyte deck could otherwise finish in
- * the wrong order and leave an older state on the server. A stuck request is
- * abandoned after 45 s so the UI never sits on "Saving…" forever.
+ * it. A stuck request is abandoned after 45 s so the UI never sits on "Saving…" forever.
  */
 let inflight: Promise<Deck> | null = null;
-let queued: Deck | null = null;
+let queued: { deck: Deck; expectedRevision?: number } | null = null;
 
-function putDeck(deck: Deck): Promise<Deck> {
+function putDeck(deck: Deck, expectedRevision?: number): Promise<Deck> {
   if (inflight) {
-    queued = deck;
-    return inflight.then(() => (queued === deck ? putDeck(deck) : queued ? putDeck(queued) : deck));
+    queued = { deck, expectedRevision };
+    return inflight.then(() => {
+      const next = queued;
+      queued = null;
+      return next ? putDeck(next.deck, next.expectedRevision) : deck;
+    });
   }
+  const effectiveExpected = expectedRevision ?? (lastSyncedRevision > 0 ? lastSyncedRevision : undefined);
   inflight = (async () => {
     try {
+      const headers: Record<string, string> = { "content-type": "application/json" };
+      if (effectiveExpected !== undefined) {
+        headers["if-match"] = `"${effectiveExpected}"`;
+      }
+      const payload =
+        effectiveExpected !== undefined ? { ...deck, expectedRevision: effectiveExpected } : deck;
       const response = await fetch(`${serverBase}/api/decks/${encodeURIComponent(deck.id!)}`, {
         method: "PUT",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify(deck),
+        headers,
+        body: JSON.stringify(payload),
         signal: AbortSignal.timeout(45_000),
       });
+      if (response.status === 409) {
+        const body = (await response.json().catch(() => null)) as
+          | { currentRevision?: number; deck?: Deck }
+          | null;
+        if (body?.deck && typeof body.currentRevision === "number") {
+          throw new HttpRevisionConflictError(body.currentRevision, body.deck);
+        }
+        throw new Error("Could not save changes — please try again");
+      }
       if (!response.ok) {
         const body = (await response.json().catch(() => null)) as { error?: string } | null;
         throw new Error(body?.error ?? `Save failed (${response.status})`);
@@ -438,15 +547,47 @@ function putDeck(deck: Deck): Promise<Deck> {
       return saved;
     } finally {
       inflight = null;
-      if (queued === deck) queued = null;
+      if (queued?.deck === deck) queued = null;
       if (!queued && pendingRemoteDeck) {
         const nextRemote = pendingRemoteDeck;
         pendingRemoteDeck = null;
-        if (nextRemote.id === activeStreamId && (nextRemote.revision ?? 1) > lastSyncedRevision) applyRemoteDeck(nextRemote);
+        if (nextRemote.id === activeStreamId && (nextRemote.revision ?? 1) > lastSyncedRevision) {
+          applyRemoteDeck(nextRemote);
+        }
       }
     }
   })();
   return inflight;
+}
+
+async function resolveConflictAndRetry(
+  conflict: HttpRevisionConflictError,
+  attemptedDeck: Deck,
+  retrySave: (mergedDeck: Deck, expectedRevision: number) => Promise<Deck | null>,
+): Promise<Deck> {
+  const merged = editor.applyRemoteDeck(conflict.deck, {
+    baseDeck: lastSyncedDeck,
+    dirtyComponentIds,
+    localDeck: attemptedDeck,
+    status: "Synced",
+  });
+  recordDeckVersion(conflict.deck);
+
+  if (!merged.hasPreservedLocalChanges) {
+    dirtyComponentIds.clear();
+    return conflict.deck;
+  }
+
+  dirtyComponentIds = new Set(merged.preservedLocalIds);
+  const toSave = deckForSave(merged.deck);
+  const retried = await retrySave(toSave, conflict.currentRevision);
+  if (retried) {
+    recordDeckVersion(retried);
+    dirtyComponentIds.clear();
+    return retried;
+  }
+  dirtyComponentIds.clear();
+  return merged.deck;
 }
 
 async function saveStandalone() {
@@ -455,42 +596,85 @@ async function saveStandalone() {
     const created = await createStandaloneDeck({});
     deck.id = created.id;
     editor.adoptId(created.id!);
+    recordDeckVersion(created);
   }
-  const saved = await putDeck(deck);
+  const expectedRevision = lastSyncedRevision > 0 ? lastSyncedRevision : undefined;
+  let saved: Deck;
+  try {
+    saved = await putDeck(deck, expectedRevision);
+    dirtyComponentIds.clear();
+  } catch (error) {
+    if (error instanceof HttpRevisionConflictError) {
+      saved = await resolveConflictAndRetry(error, deck, (mergedDeck, nextExpected) =>
+        putDeck(mergedDeck, nextExpected),
+      );
+    } else {
+      throw error;
+    }
+  }
   editor.adoptId(saved.id!);
   rememberDeckId(saved.id!);
   watchDeck(saved);
-  editor.status = `Saved ${saved.updatedAt}`;
+  editor.status = "Saved";
 }
 
 /**
- * Hosted save. Preferred path is a direct PUT to our server: the MCP route
- * goes through the host's API, and some MCP hosts reject tool inputs above 1 MB
- * ("Input too large"), which any deck with inline images exceeds. If direct PUT
- * fails (or we do not know our own URL), falls back to the `save_deck` MCP tool.
- * Only the id/revision are taken from the response: the editor keeps its own state.
+ * Hosted save. Preferred path is a direct PUT to our server with `expectedRevision`:
+ * if a `409 Conflict` occurs (e.g. an assistant patched concurrently), automatically
+ * 3-way merges the user's dirty components onto the server's latest deck and retries
+ * once—never clobbering assistant edits or losing user edits.
  */
-async function saveHosted() {
-  const deck = deckForSave();
-  const { deck: saved, deckId: savedId, revision: savedRevision } = await saveHostedDeck({
-    deck,
-    serverBase,
-    hostConnected,
-    putDeck,
-    callSaveTool: (d) => app.callServerTool({ name: "save_deck", arguments: { deck: d } }) as Promise<ToolResultLike>,
-  });
-  const effectiveId = saved?.id ?? savedId;
-  if (effectiveId) {
-    const effectiveDeck: Deck = saved ?? {
-      ...deck,
-      id: effectiveId,
-      revision: savedRevision ?? deck.revision,
-    };
+async function saveHosted(overrideDeck?: Deck) {
+  const deck = deckForSave(overrideDeck);
+  const expectedRevision = lastSyncedRevision > 0 ? lastSyncedRevision : undefined;
+
+  const runSave = (targetDeck: Deck, rev?: number) =>
+    saveHostedDeck({
+      deck: targetDeck,
+      expectedRevision: rev,
+      serverBase,
+      hostConnected,
+      putDeck,
+      callSaveTool: (d, expected) =>
+        app.callServerTool({
+          name: "save_deck",
+          arguments: expected !== undefined ? { deck: d, expectedRevision: expected } : { deck: d },
+        }) as Promise<ToolResultLike>,
+    });
+
+  let effectiveDeck: Deck | null = null;
+  let effectiveId: string | undefined;
+
+  try {
+    const { deck: saved, deckId: savedId, revision: savedRevision } = await runSave(deck, expectedRevision);
+    effectiveId = saved?.id ?? savedId;
+    if (effectiveId) {
+      effectiveDeck = saved ?? {
+        ...deck,
+        id: effectiveId,
+        revision: savedRevision ?? deck.revision,
+      };
+      dirtyComponentIds.clear();
+    }
+  } catch (error) {
+    if (error instanceof HttpRevisionConflictError) {
+      effectiveDeck = await resolveConflictAndRetry(error, deck, async (mergedDeck, nextExpected) => {
+        const res = await runSave(mergedDeck, nextExpected);
+        return res.deck ?? (res.deckId ? { ...mergedDeck, id: res.deckId, revision: res.revision ?? nextExpected + 1 } : null);
+      });
+      effectiveId = effectiveDeck.id;
+    } else {
+      throw error;
+    }
+  }
+
+  if (effectiveId && effectiveDeck) {
     recordDeckVersion(effectiveDeck);
     editor.adoptId(effectiveId);
     if (effectiveDeck.revision) editor.deck.revision = effectiveDeck.revision;
+    layoutState = needsFlatten(editor.deck) ? "provisional" : "ready";
     watchDeck(effectiveDeck);
-    void syncModelContext(effectiveDeck);
+    void syncModelContext(effectiveDeck, layoutState);
   }
 }
 
@@ -516,6 +700,8 @@ async function reset() {
   const blank = emptyDeck("Untitled page");
   blank.slides = [emptySlide("Page 1")];
   blank.id = id;
+  layoutState = "ready";
+  dirtyComponentIds.clear();
   editor.setDeck(blank, "Blank page");
   await save();
 }
@@ -701,8 +887,6 @@ document.getElementById("present-btn")!.addEventListener("click", () => editor.p
 /**
  * Presenting from the chat card or the side panel: ask the host for its full
  * screen surface for the duration, and hand the previous one back afterwards.
- * (The presenter also tries the browser's own full screen; a sandboxed host
- * frame usually refuses that, so this is what makes the slide big there.)
  */
 let modeBeforePresenting: Exclude<Mode, "standalone"> | null = null;
 let presentModeRequest: Promise<void> = Promise.resolve();
@@ -737,9 +921,24 @@ function applyLoadedHostedDeck(deck: Deck, statusLabel = "Ready") {
   hostedWaitTimer = undefined;
   hideHostedOverlay();
   if (deck.id && deck.id === activeStreamId && (deck.revision ?? 1) <= lastSyncedRevision) return;
+
+  const provisional = needsFlatten(deck);
+  dirtyComponentIds.clear();
+  recordDeckVersion(deck);
+
+  if (provisional) {
+    layoutState = "provisional";
+    // Publish minimal provisional context first (never advertising dead pre-flatten IDs).
+    void syncModelContext(deck, "provisional");
+    editor.setDeck(deck, "Preparing page…");
+    watchDeck(deck);
+    return;
+  }
+
+  layoutState = "ready";
   editor.setDeck(deck, statusLabel);
   watchDeck(deck);
-  void syncModelContext(deck);
+  void syncModelContext(deck, "ready");
 }
 
 async function retryRecoverDeck(deckId: string, deckUrl?: string) {
@@ -921,19 +1120,34 @@ app.ontoolcancelled = () => {
   });
 };
 
+// Immediate post-flatten save: avoid waiting an extra 800 ms before publishing
+// the authoritative `layoutState: "ready"` model context with surviving IDs.
+editor.onFlattenComplete = (flattened) => {
+  if (!standalone && !hostedDeckLoaded) return;
+  window.clearTimeout(autosave);
+  autosave = undefined;
+  const run = standalone ? saveStandalone() : saveHosted(flattened);
+  void run
+    .then(() => {
+      layoutState = "ready";
+    })
+    .catch(() => {
+      layoutState = "ready";
+      void syncModelContext(flattened, "ready");
+    });
+};
+
 // Autosave, debounced, so a closed tab or a "give me the file" in chat never
 // sees stale slides.
 let autosave: number | undefined;
-editor.onChange = () => {
+editor.onChange = (changedDeck) => {
   if (!standalone && !hostedDeckLoaded) return;
-  window.clearTimeout(autosave);
-  autosave = window.setTimeout(() => {
-    autosave = undefined;
-    const run = standalone ? saveStandalone() : saveHosted();
-    void run.catch(() => {
-      /* surfaced on explicit Save */
-    });
-  }, 800);
+  if (lastSyncedDeck) {
+    for (const id of diffDirtyComponentIds(lastSyncedDeck, changedDeck)) {
+      dirtyComponentIds.add(id);
+    }
+  }
+  scheduleAutosave(800);
 };
 
 async function start() {

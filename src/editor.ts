@@ -7,7 +7,9 @@ import {
   parseBorder,
   resolveComponentBorder,
 } from "./color.ts";
+import type { CanvasViewport } from "./canvas-outline.ts";
 import { ensureFontStyles, flattenHtmlDocument, needsFlatten, prepareDeckFonts } from "./flatten.ts";
+import { mergeDecksThreeWay, type ThreeWayMergeResult } from "./hosted-bridge.ts";
 import {
   FONT_CATEGORIES,
   FONT_OPTIONS,
@@ -113,6 +115,8 @@ export class SlideEditor {
   panY = 36;
   status = "Ready";
   onSelectionChange?: () => void;
+  onViewportChange?: () => void;
+  onFlattenComplete?: (deck: Deck) => void;
   private lastSelection = "";
   onChange: ((deck: Deck) => void) | null = null;
   /** Presenter mode started / ended; the app shell uses it to ask the host for full screen. */
@@ -242,6 +246,88 @@ export class SlideEditor {
     void this.flattenImported();
   }
 
+  /** Number of saved states available to undo. */
+  get historyDepth(): number {
+    return this.history.length;
+  }
+
+  get canUndo(): boolean {
+    return this.history.length > 0;
+  }
+
+  get canRedo(): boolean {
+    return this.future.length > 0;
+  }
+
+  get isFlattening(): boolean {
+    return this.flattening || needsFlatten(this.deck);
+  }
+
+  /**
+   * Apply a remote deck update (e.g., an assistant SSE patch or 409 conflict
+   * refresh) without wiping the user's Undo stack or discarding non-conflicting
+   * local edits.
+   */
+  applyRemoteDeck(
+    remoteDeck: Deck,
+    options?: {
+      baseDeck?: Deck | null;
+      dirtyComponentIds?: ReadonlySet<string>;
+      localDeck?: Deck;
+      status?: string;
+    },
+  ): ThreeWayMergeResult {
+    const live = !!remoteDeck.id && remoteDeck.id === this.deck.id && remoteDeck.mode === this.deck.mode && !needsFlatten(remoteDeck);
+    const previous = this.deck;
+    const editBase = this.editing ? this.editingBaseDeck : null;
+    if (this.editing) this.finishTextEdit(false);
+    if (this.emitTimer != null) {
+      window.clearTimeout(this.emitTimer);
+      this.emitTimer = null;
+    }
+
+    const preMerge = snapshot(this.deck);
+    const merged = mergeDecksThreeWay({
+      baseDeck: options?.baseDeck ?? null,
+      localDeck: options?.localDeck ?? preMerge,
+      remoteDeck,
+      dirtyComponentIds: options?.dirtyComponentIds,
+    });
+
+    // Preserve the entire Undo history: keep pre-inline-edit base if mid-typing, then pre-merge state.
+    if (editBase && JSON.stringify(editBase) !== JSON.stringify(preMerge)) {
+      this.history.push(editBase);
+      if (this.history.length > HISTORY_LIMIT) this.history.shift();
+    }
+    this.history.push(preMerge);
+    if (this.history.length > HISTORY_LIMIT) this.history.shift();
+    this.future = [];
+
+    const page = live ? merged.deck.slides.findIndex((s) => s.id === this.current().id) : -1;
+    const preview = live && this.presenter instanceof InteractivePreview ? this.presenter : null;
+    if (!preview) this.presenter?.close();
+
+    this.deck = snapshot(merged.deck);
+    prepareDeckFonts(this.deck);
+    ensureFontStyles(this.deck.fontCss, this.deck.customFontUrls);
+    this.committed = snapshot(this.deck);
+    this.slideIndex = Math.max(0, page);
+    const visible = new Set(page < 0 ? [] : this.current().components.filter((c) => !c.hidden).map((c) => c.id));
+    this.selectedIds = this.selectedIds.filter((id) => visible.has(id));
+    if (this.hoveredId && !visible.has(this.hoveredId)) this.hoveredId = null;
+
+    const focused = this.el("props").contains(document.activeElement) ? document.activeElement?.id : undefined;
+    this.el("props").replaceChildren();
+    this.status = options?.status ?? (remoteDeck.source === "agent" ? "Updated by assistant" : "Synced");
+    this.render();
+    if (focused && live) document.getElementById(focused)?.focus({ preventScroll: true });
+    preview?.refresh(snapshot(this.deck), previous);
+    if (needsFlatten(this.deck)) {
+      void this.flattenImported();
+    }
+    return merged;
+  }
+
   getDeck(): Deck {
     this.finishTextEdit();
     this.flushEmit();
@@ -268,6 +354,7 @@ export class SlideEditor {
     this.flattenGen += 1;
     if (this.flattening || !needsFlatten(this.deck)) return;
     this.flattening = true;
+    let completed: Deck | null = null;
     try {
       while (needsFlatten(this.deck)) {
         const currentGen = this.flattenGen;
@@ -280,8 +367,11 @@ export class SlideEditor {
             : await flattenHtmlDocument(deckToHtml(targetDeck));
         } catch (error) {
           if (this.flattenGen !== currentGen) continue;
+          delete this.deck.rawHtml;
+          this.committed = snapshot(this.deck);
           this.status = error instanceof Error ? error.message : "Import failed";
           this.renderStatus();
+          completed = this.committed;
           break;
         }
         if (this.flattenGen !== currentGen) continue;
@@ -298,10 +388,17 @@ export class SlideEditor {
         this.status = "Ready";
         this.render();
         if (!this.userZoomed) this.fit();
-        this.onChange?.(this.committed);
+        completed = this.committed;
       }
     } finally {
       this.flattening = false;
+    }
+    if (completed) {
+      if (this.onFlattenComplete) {
+        this.onFlattenComplete(completed);
+      } else {
+        this.onChange?.(completed);
+      }
     }
   }
 
@@ -526,6 +623,7 @@ export class SlideEditor {
     viewport.addEventListener("contextmenu", (event) => this.onContextMenu(event));
     viewport.addEventListener("dragover", (event) => event.preventDefault());
     viewport.addEventListener("drop", (event) => void this.onDrop(event));
+    viewport.addEventListener("scroll", () => this.onViewportChange?.(), { passive: true });
 
     window.addEventListener("pointerdown", (event) => {
       const menu = this.root.querySelector<HTMLElement>("#context-menu");
@@ -643,6 +741,7 @@ export class SlideEditor {
   private applyTransform() {
     this.el("stage").style.transform =
       `translate(${this.panX}px, ${this.panY}px) scale(${this.zoom})`;
+    this.onViewportChange?.();
   }
 
   /** Change zoom keeping the slide point under (clientX, clientY) fixed. */
@@ -2042,7 +2141,7 @@ export class SlideEditor {
     if (changed) this.commit(label);
   }
 
-  private undo() {
+  undo() {
     this.finishTextEdit();
     const previous = this.history.pop();
     if (!previous) return;
@@ -2053,7 +2152,7 @@ export class SlideEditor {
     this.render();
   }
 
-  private redo() {
+  redo() {
     const next = this.future.pop();
     if (!next) return;
     this.history.push(this.committed);
@@ -2080,6 +2179,21 @@ export class SlideEditor {
     this.slideIndex = returned >= 0 ? returned : same >= 0 ? same : Math.min(this.slideIndex, slides.length - 1);
     const ids = new Set(this.current().components.map((component) => component.id));
     this.selectedIds = this.selectedIds.filter((id) => ids.has(id));
+  }
+
+  /** Compute the user's currently visible vertical range in slide/page coordinates. */
+  getVisibleViewportInSlideCoords(): CanvasViewport {
+    const viewport = this.el("viewport");
+    const vh = viewport.clientHeight || 600;
+    const scrollTop = viewport.scrollTop || 0;
+    const zoom = Math.max(0.05, this.zoom);
+    const size = this.size();
+    const rawStart = (scrollTop - this.panY) / zoom;
+    const rawEnd = (scrollTop + vh - this.panY) / zoom;
+    const yStart = Math.max(0, Math.round(rawStart));
+    const maxH = Math.max(size.height, Math.round(rawEnd));
+    const yEnd = Math.max(yStart + 1, Math.min(maxH, Math.round(rawEnd)));
+    return { yStart, yEnd, scrollY: yStart };
   }
 
   /** Compute the center of the user's currently visible viewport in slide/page coordinates. */
