@@ -75,7 +75,7 @@ test("tools have stable order, official hints, canonical ops schema and app-only
   const schema = tools.find(t => t.name === "patch_canvas")!.inputSchema;
   assert.ok(schema.required?.includes("ops"));
   const ops = schema.properties!.ops as { items: { anyOf: { properties: { op: { const: string } } }[] } };
-  assert.deepEqual(new Set(ops.items.anyOf.map(item => item.properties.op.const)), new Set(OP_EXAMPLES.map(op => op.op)));
+  assert.deepEqual(new Set(ops.items.anyOf.map(item => item.properties.op.const)), new Set([...OP_EXAMPLES.map(op => op.op), "insert_section", "replace_section"])); // section ops get OP_EXAMPLES entries in the contract wiring pass
   patchOpsSchema.parse(OP_EXAMPLES);
 });
 

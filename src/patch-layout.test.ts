@@ -56,5 +56,5 @@ test("column shifts use group minY and exclusions, move linked peers, expand the
   assert.deepEqual(shiftRegion(slide, { ...spec, excludeIds: ["d"] }), []);
   assert.deepEqual(new Set(shiftRegion(slide, spec)), new Set(["section", "c", "d", "e"]));
   assert.deepEqual(items.map(c => c.y), [0, 80, 125, 190, 210, 210, 140]);
-  assert.equal(section.height, 240);
+  assert.equal(section.height, 250); // original 10px bottom padding is preserved
 });

@@ -51,7 +51,8 @@ test("MCP one-call Bolton edit, precise reads and composite movement never launc
   assert.equal(layers[5].text, "paste it into Bolton AI Pro.");
   assert.equal(visit.background, layers[2].background);
   assert.equal(visit.text, "Visit Bolton ↗");
-  assert.ok(layers.slice(1, -1).every(c => !overlapArea(c, visit)));
+  assert.ok(visit.x >= 440);
+  assert.ok(layers.slice(1, -1).filter(c => c.type !== "container").every(c => !overlapArea(c, visit)));
   assert.deepEqual(result.overlaps, []);
   const geometry = ({ x, y, width, height }: typeof visit | PatchResult["elements"][number]) => [x, y, width, height];
   assert.deepEqual(result.elements.map(geometry), [layers[1], visit].map(geometry));

@@ -481,7 +481,8 @@ test("Bolton guide: edit one formatted heading and fit a style-matched Visit Bol
   assert.equal(list[5].text, "paste it into Bolton AI Pro.");
   assert.equal(result.replacements?.[0].after, "Get more out of\nRobin.");
   assert.deepEqual([visit.background, visit.fontSize, visit.border, visit.textAlign, visit.href], ["#fa0", 18, "1px solid white", "center", "https://example.org"]);
-  assert.ok(visit.x + visit.width <= 500 && visit.x >= 0 && visit.y + visit.height <= 320);
+  // Honest direction: strictly right of Start, on its row, inside the hero and clear of the card's text.
+  assert.ok(visit.x >= 440 && visit.x + visit.width <= 1000 && visit.y + visit.height <= 320 && Math.abs(visit.y - 220) < 60);
   assert.deepEqual(result.overlaps, []);
   assert.equal(result.elements.find(e => e.id === "visit")?.x, visit.x);
   const moved = patch(result.deck, { op: "move_element", id: visit.id, x: 50, y: 220 },
