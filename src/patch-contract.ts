@@ -24,68 +24,138 @@ export const patchDescription = [
 // The strict per-operation Zod union in patch.ts is the source of truth for
 // validation, but its JSON Schema is ~73 KB (21 copies of style/frame/place
 // objects). Hosts and strict provider validators need a small, flat schema:
-// only portable keywords (type, properties, items, enum, required, minimum,
-// description) without $ref, oneOf, const or tuple items.
+// only portable keywords (type, properties, items, enum, required,
+// additionalProperties, description) without $ref, oneOf/anyOf/allOf, const or
+// tuple items.
+//
+// Strictness contract: every published object (the top level, each op item and
+// each nested map: place, selector, where, region, style, set, delta,
+// replaceText, interaction, cells) sets `additionalProperties: false` and lists
+// typed properties. Property types are derived from the Zod source so they can
+// never drift. A few advanced editor fields (animation, controlMeta,
+// tabPanel, disclosure, flow, table matrices on `set`, margin and similar
+// import-only styling) are still accepted by the server but intentionally not
+// published, to keep the schema under ~10 000 characters; use insert_html_block
+// for interactive widgets. The forgiving handler accepts aliases for hosts
+// that do not validate client-side.
 const operationUnion = patchOpsSchema.element as unknown as { options: Array<{ shape: Record<string, unknown> & { op: { value: string } } }> };
 const OP_FIELDS = new Map<string, Set<string>>(operationUnion.options.map(o => [o.shape.op.value, new Set(Object.keys(o.shape))]));
 export const OP_NAMES = [...OP_FIELDS.keys()];
-const updateShape = operationUnion.options.find(o => o.shape.op.value === "update_element")!.shape as unknown as { set: { unwrap(): { shape: object } } };
-const SET_FIELDS = Object.keys(updateShape.set.unwrap().shape);
+const updateShape = operationUnion.options.find(o => o.shape.op.value === "update_element")!.shape as unknown as { set: { unwrap(): { shape: Record<string, z.ZodType> } } };
+const LAYER_SHAPE = updateShape.set.unwrap().shape;
+const SET_FIELDS = Object.keys(LAYER_SHAPE);
 
-const str = (description: string, extra: Record<string, unknown> = {}) => ({ type: "string", description, ...extra });
+const SET_ONLY_FIELDS_LIST = ["richHtml", "placeholder", "alt", "linkTarget", "interactionId", "arrowHeads", "arrowDash", "arrowCurve"];
+/** Accepted by the server but not published (see strictness contract above). */
+export const UNPUBLISHED_OP_FIELDS = new Set([
+  "compiledBlock", "element", "animation", "controlMeta", "controlDecoration", "tabPanel", "disclosure", "flow", "table",
+  "margin", "wordSpacing", "fontVariantNumeric", "wordBreak", "textOverflow", "borderRadiusCss", "shadow", "clipInset",
+  "backdropFilter", "anchorAliases", "paddingTop", "paddingBottom", "paddingLeft", "paddingRight",
+  "delta", "maxMatches", "visibleOnly", "adjustPageHeight", ...SET_ONLY_FIELDS_LIST,
+  "fontStyle", "verticalAlign", "textDecoration", "whiteSpace", "borderWidth", "borderStyle", "borderColor", "objectFit",
+]);
+
+type Json = Record<string, unknown>;
+/** Zod type → compact portable JSON Schema: nullable collapses to its base type, bounds are left to the server. */
+function typed(field: z.ZodType, enums = true): Json {
+  const compact = (node: Json): Json => {
+    const options = (node.anyOf ?? node.oneOf) as Json[] | undefined;
+    if (options) {
+      const rest = options.filter(o => o.type !== "null");
+      return rest.length === 1 ? compact(rest[0]!) : { type: "string" };
+    }
+    const out: Json = {};
+    if (node.type) out.type = node.type;
+    if (node.enum && enums) out.enum = node.enum;
+    if (node.type === "array" && node.items) out.items = compact(node.items as Json);
+    return out;
+  };
+  return compact(z.toJSONSchema(field, { io: "input", unrepresentable: "any", target: "draft-7" }) as Json);
+}
+/** `enums: false` keeps repeated copies small; the one `style` map keeps its enums and the server validates the rest. */
+const pick = (names: string[], enums = false) => Object.fromEntries(names.map(n => [n, typed(LAYER_SHAPE[n]!, enums)]));
+
+const str = (description?: string, extra: Record<string, unknown> = {}) => ({ type: "string", ...(description ? { description } : {}), ...extra });
 const num = (description?: string) => ({ type: "number", ...(description ? { description } : {}) });
 const int = (description?: string) => ({ type: "integer", minimum: 0, ...(description ? { description } : {}) });
 const bool = (description?: string) => ({ type: "boolean", ...(description ? { description } : {}) });
 const list = (items: Record<string, unknown>, description?: string) => ({ type: "array", items, ...(description ? { description } : {}) });
-const obj = (description: string, properties?: Record<string, unknown>, required?: string[]) =>
-  ({ type: "object", description, ...(properties ? { properties } : {}), ...(required ? { required } : {}) });
+/** Objects with known properties are always closed: unknown keys are rejected. */
+const obj = (description: string, properties: Record<string, unknown>, required?: string[]) =>
+  ({ type: "object", ...(description ? { description } : {}), properties, additionalProperties: false, ...(required ? { required } : {}) });
 const ids = (description: string) => list({ type: "string" }, description);
+
+const STYLE_FIELDS = ["fontSize", "fontWeight", "fontFamily", "fontStyle", "color", "textAlign", "verticalAlign", "lineHeight",
+  "letterSpacing", "textDecoration", "whiteSpace", "background", "border", "borderWidth", "borderStyle", "borderColor",
+  "borderRadius", "padding", "boxShadow", "opacity", "rotation", "objectFit"];
+const LAYER_FIELDS = ["name", "x", "y", "width", "height", "text", "html", "src", "hidden", "href", "groupId", "anchorId",
+  "x1", "y1", "x2", "y2", "arrowStyle", "strokeColor", "strokeWidth"];
+/** Valid inside `set` only (still accepted directly on an op by the server). */
+const SET_ONLY_FIELDS = SET_ONLY_FIELDS_LIST;
+const STYLE_SHORTCUT_FIELDS = ["fontSize", "fontWeight", "fontFamily", "color", "textAlign", "lineHeight", "letterSpacing",
+  "background", "border", "borderRadius", "padding", "boxShadow", "opacity"];
+const styleProps = () => pick(STYLE_SHORTCUT_FIELDS);
+const layerProps = () => ({ ...pick(STYLE_FIELDS), ...pick(LAYER_FIELDS), ...pick(SET_ONLY_FIELDS), w: num(), h: num() });
+// Directly on an op only the common look fields are published; the rest live in `set`.
+const DIRECT_STYLE_FIELDS = [...STYLE_SHORTCUT_FIELDS, "rotation"];
+const opProps = () => ({ ...pick(DIRECT_STYLE_FIELDS), ...pick(LAYER_FIELDS), w: num(), h: num() });
+// Tab and button actions are accepted by the server but not published: build tabs with insert_html_block.
+const interactionProps = () => ({
+  kind: str("link needs href; scroll needs targetAnchor; slide needs slideIndex; copy needs text; toggle needs targetIds",
+    { enum: ["link", "scroll", "slide", "copy", "toggle"] }),
+  href: str(), target: str(undefined, { enum: ["_blank", "_self"] }), targetAnchor: str(), slideIndex: int(), text: str(), feedback: str(),
+  targetIds: ids("Layer ids"), open: bool(), labelOpen: str(), labelClosed: str(),
+});
 
 export const PATCH_OP_ITEM_SCHEMA = obj("One operation; send only the fields its op uses. Full recipes: canvas://guide/editing.", {
   op: { type: "string", enum: OP_NAMES },
-  slideIndex: int("Zero-based page. Omitted text searches span pages"),
-  id: str("Target layer id (table group id for update_table)"),
-  ids: ids("Layer ids for align, distribute, delete, duplicate, reorder, group"),
-  groupId: str("Group id to target or assign"),
-  componentIds: ids("Limit find_replace or replace_section to these layer ids"),
-  selector: obj("Target without an id: text, exactText, kind, role, groupId, region"),
-  text: str("Plain text; \\n for line breaks"),
-  html: str("Script-free HTML fragment (insert_html_block, insert_section, replace_section)"),
-  kind: str("add_element kind", { enum: ["text", "container", "box", "image", "arrow", "table", "input", "html", "button"] }),
-  x: num(), y: num(), dx: num("Nudge right"), dy: num("Nudge down"), width: num(), height: num(),
-  set: obj("Properties to change, e.g. {\"color\":\"#163b61\",\"w\":180}; null clears"),
-  style: obj("Look shortcut: fontSize, fontWeight, color, background, borderRadius, padding, textAlign"),
-  place: obj("Place next to a layer instead of guessing coordinates", {
+  slideIndex: int(),
+  id: str("Target layer id"),
+  ids: ids("Layer ids"),
+  groupId: str(),
+  componentIds: ids("Limit to these layer ids"),
+  selector: obj("Target without an id", {
+    text: str("Contains text"), exactText: str(), kind: str("Layer type"), role: str("heading, button, card, link…"),
+    groupId: str(), slideIndex: int(),
+  }),
+  html: str("Script-free HTML fragment"),
+  kind: str(undefined, { enum: ["text", "container", "box", "image", "arrow", "table", "input", "html", "button"] }),
+  dx: num(), dy: num(),
+  set: obj("Properties to change; null clears", layerProps()),
+  style: obj("Look shortcut", styleProps()),
+  place: obj("Place next to a layer", {
     relativeTo: str("Anchor layer or group id"),
     position: str("Side", { enum: ["right_of", "left_of", "below", "above", "inside_top", "inside_bottom", "replace"] }),
     align: str("Cross-axis alignment", { enum: ["start", "center", "end"] }),
-    gap: num(), autoShiftBelow: bool("Push content below down to make room"), avoidOverlap: bool(), replaceTarget: bool(),
+    gap: num(), autoShiftBelow: bool("Push content below down"), avoidOverlap: bool(), replaceTarget: bool(),
   }, ["relativeTo", "position"]),
-  matchStyleFrom: str("Copy the look of this layer id"),
-  href: str("https:, mailto:, tel: or #anchor link"),
-  preserveFormatting: bool("Keep bold, italics and line breaks when changing text"),
-  replaceText: obj("Change one phrase: {\"find\":\"Pro\",\"replace\":\"Plus\"}"),
-  find: str("find_replace search text"), replace: str("Replacement text"),
-  expectedMatches: int("Occurrences you expect; mismatch aborts safely"), all: bool("Allow many matching layers"),
-  caseSensitive: bool(), regex: bool(), wholeWord: bool(),
-  where: obj("bulk_update filter: ids, types, query, groupId, color, background, fontFamily, region"),
-  alignment: str("align_elements edge", { enum: ["left", "center", "right", "top", "middle", "bottom"] }),
-  axis: str("distribute_elements axis", { enum: ["horizontal", "vertical"] }),
-  gap: num("Spacing between items"),
-  action: str("reorder_elements: bring_forward|send_backward|bring_to_front|send_to_back|move_to. update_table: set_cell|set_cells|add_row|remove_row|add_col|remove_col"),
-  index: int(), row: int(), col: int(), value: str("Table cell value"), values: list({ type: "string" }, "Row or column values"),
-  cells: list(obj("Cell", { row: int(), col: int(), value: str("Value") }, ["row", "col", "value"])),
-  below: str("insert_section: section, group or layer id to insert after"), above: str("insert_section: id to insert before"),
-  yStart: num("replace_section band top"), yEnd: num("replace_section band bottom"), newGroupId: str("Group id for the new section"),
-  fromY: num("shift_region start"), toY: num(), xRange: list({ type: "number" }, "[minX, maxX]"), excludeIds: ids("Layers to keep in place"),
-  region: obj("Area: {x,y,width,height} for find_replace; {minX,maxX,minY,maxY} for delete_elements"),
-  shiftBelow: bool(), autoShiftBelow: bool(), maxWidth: num(),
-  reflowMode: str("How content below makes room", { enum: ["auto", "full_width", "column"] }),
-  order: list({ type: "integer", minimum: 0 }, "reorder_slides: every current index once"),
-  name: str("Layer or page name"), background: str("Page or layer background"),
-  title: str("update_deck title"), mode: str("update_deck mode", { enum: ["free", "slide"] }),
-  interaction: obj("Advanced action, e.g. {\"kind\":\"scroll\",\"targetAnchor\":\"faq\"}"),
-  targetSlideIndex: int("duplicate_elements destination page"),
+  ...opProps(),
+  matchStyleFrom: str("Copy the look of this layer"),
+  preserveFormatting: bool("Keep bold, italics, line breaks"),
+  replaceText: obj("Change one phrase", { find: str(), replace: str(), caseSensitive: bool() }, ["find", "replace"]),
+  find: str(), replace: str(),
+  expectedMatches: int("Mismatch aborts safely"),
+  all: bool(), caseSensitive: bool(), regex: bool(), wholeWord: bool(),
+  where: obj("bulk_update filter", { ids: ids("Layer ids"), types: ids("Layer types"), query: str(),
+    groupId: str(), color: str(), background: str(), fontFamily: str(), minFontSize: num(), maxFontSize: num() }),
+  alignment: str(undefined, { enum: ["left", "center", "right", "top", "middle", "bottom"] }),
+  axis: str(undefined, { enum: ["horizontal", "vertical"] }),
+  gap: num(),
+  action: str("reorder: bring_forward|send_backward|bring_to_front|send_to_back|move_to; table: set_cell|set_cells|add_row|remove_row|add_col|remove_col"),
+  index: int(), row: int(), col: int(), value: str("Cell text"), values: list({ type: "string" }, "Row or column cell text"),
+  cells: list(obj("", { row: int(), col: int(), value: str() }, ["row", "col", "value"])),
+  below: str("insert_section: id to insert after"), above: str("insert_section: id to insert before"),
+  yStart: num(), yEnd: num(), newGroupId: str(),
+  fromY: num(), toY: num(), xRange: list({ type: "number" }, "[minX, maxX]"), excludeIds: ids("Layers to keep in place"),
+  region: obj("x,y,width,height or minX,maxX,minY,maxY",
+    { minX: num(), maxX: num(), minY: num(), maxY: num(), x: num(), y: num(), width: num(), height: num() }),
+  shiftBelow: bool(), autoShiftBelow: bool(), maxWidth: num(), includeGroup: bool(),
+  reflowMode: str(undefined, { enum: ["auto", "full_width", "column"] }),
+  order: list({ type: "integer", minimum: 0 }, "Every page index once"),
+  background: str(),
+  title: str(), mode: str(undefined, { enum: ["free", "slide"] }),
+  interaction: obj("Advanced action", interactionProps(), ["kind"]),
+  targetSlideIndex: int(),
 }, ["op"]);
 
 export const PATCH_INPUT_JSON_SCHEMA = {

@@ -4,8 +4,9 @@ import { after, before, test } from "node:test";
 import { build } from "vite";
 import { closeBlockCompiler, compileHtmlBlockWithBrowser, withBrowserContext } from "./block-compiler.ts";
 import { findChromiumExecutable } from "./pdf.ts";
+import { noisePng } from "../tests/fixtures/noise-png.ts";
 import { emptyDeck, type SlideComponent } from "./types.ts";
-import { renderCanvasSnapshot, type CanvasSnapshotResult } from "./visual-snapshot.ts";
+import { DEFAULT_MAX_IMAGE_BYTES, renderCanvasSnapshot, type CanvasSnapshotResult } from "./visual-snapshot.ts";
 
 const hasChromium = (() => { try { return Boolean(findChromiumExecutable()); } catch { return false; } })();
 const browserOnly = { skip: hasChromium ? false : "Chromium not installed" };
@@ -39,12 +40,12 @@ function deckFixture() {
 }
 
 function assertPng(result: CanvasSnapshotResult) {
-  const png = Buffer.from(result.pngBase64, "base64");
+  const png = Buffer.from(result.imageBase64, "base64");
   assert.equal(result.mimeType, "image/png");
   assert.equal(png.subarray(0, 8).toString("hex"), pngSignature);
   assert.equal(png.readUInt32BE(16), result.width);
   assert.equal(png.readUInt32BE(20), result.height);
-  assert.equal(png.length, result.byteLength);
+  assert.equal(png.length, result.imageBytes);
   assert.ok(png.length > 200 && png.length < 180 * 1024, `PNG size: ${png.length}`);
 }
 
@@ -62,7 +63,7 @@ test("full PNG is bounded, compact and exercises the warm snapshot path", browse
     assertPng(result);
   }
   const median = timings.slice().sort((a, b) => a - b)[1];
-  t.diagnostic(`Warm 1024px PNG: ${timings.map(n => n.toFixed(1)).join(", ")} ms; median ${median.toFixed(1)} ms; ${cold.byteLength} bytes`);
+  t.diagnostic(`Warm 1024px PNG: ${timings.map(n => n.toFixed(1)).join(", ")} ms; median ${median.toFixed(1)} ms; ${cold.imageBytes} bytes`);
   assert.ok(median < 4000, "Warm snapshots should stay below the browser deadline with headroom");
   assert.equal(JSON.stringify(deck), original);
 });
@@ -90,7 +91,7 @@ test("rendered diagnostics find overflowing white-on-white text and rotated off-
   assert.ok(overflow && overflow.scrollH > overflow.clientH + 3);
   const low = result.diagnostics.lowContrast.find(d => d.id === "headline");
   assert.deepEqual(low, { id: "headline", textColor: "rgb(255, 255, 255)", bgColor: "rgb(255, 255, 255)",
-    ratio: 1, preview: "Invisible headline" });
+    ratio: 1, required: 3, preview: "Invisible headline" });
   assert.ok(!result.diagnostics.lowContrast.some(d => d.id === "caption"));
   assert.deepEqual(result.diagnostics.outOfBounds.map(b => b.id), ["off-page"]);
   assert.ok(result.diagnostics.outOfBounds[0].w > 200);
@@ -173,4 +174,43 @@ test("unavailable browser falls back with explicit warning and elapsed time", br
     if (previous === undefined) delete process.env.CHROMIUM_PATH;
     else process.env.CHROMIUM_PATH = previous;
   }
+});
+
+test("WCAG AA: normal 14px text at ~3.5:1 is flagged while 24px large text at the same ratio is not", browserOnly, async () => {
+  const deck = emptyDeck("Contrast");
+  deck.width = 800; deck.height = 400; deck.mode = "slide";
+  deck.slides[0].background = "#ffffff";
+  // #858585 on white is ~3.7:1: passes the 3:1 large-text bar, fails the 4.5:1 normal-text bar.
+  deck.slides[0].components = [
+    layer("small", "text", { x: 20, y: 20, width: 300, height: 30, text: "Normal body text", fontFamily: "Arial", fontSize: 14, color: "#858585" }),
+    layer("large", "text", { x: 20, y: 80, width: 400, height: 50, text: "Large heading text", fontFamily: "Arial", fontSize: 24, color: "#858585" }),
+    layer("bold", "text", { x: 20, y: 160, width: 400, height: 40, text: "Bold subheading", fontFamily: "Arial", fontSize: 19, fontWeight: 700, color: "#858585" }),
+    layer("medium", "text", { x: 20, y: 220, width: 400, height: 40, text: "Medium subheading", fontFamily: "Arial", fontSize: 19, fontWeight: 600, color: "#858585" }),
+  ];
+  const { diagnostics } = await renderCanvasSnapshot(deck);
+  const flagged = new Map(diagnostics.lowContrast.map(d => [d.id, d]));
+  assert.ok(flagged.has("small") && flagged.get("small")!.required === 4.5);
+  assert.ok(flagged.get("small")!.ratio > 3 && flagged.get("small")!.ratio < 4.5);
+  assert.ok(!flagged.has("large"), "24px text at 3.7:1 is AA-compliant");
+  assert.ok(!flagged.has("bold"), "18.66px+ bold counts as large text");
+  assert.ok(flagged.has("medium"), "19px at weight 600 is normal text");
+});
+
+test("tall photo-heavy pages stay inside the picture byte budget and report honest numbers", browserOnly, async () => {
+  const deck = emptyDeck("Tall page");
+  deck.width = 1200; deck.height = 5000; deck.mode = "free";
+  const noise = noisePng(700);
+  deck.slides[0].background = "#ffffff";
+  deck.slides[0].components = Array.from({ length: 5 }, (_, i) =>
+    layer(`photo-${i}`, "image", { x: 100, y: 100 + i * 950, width: 1000, height: 900, src: noise }));
+  const result = await renderCanvasSnapshot(deck);
+  assert.ok(result.imageBytes <= DEFAULT_MAX_IMAGE_BYTES, `${result.imageBytes} bytes`);
+  assert.equal(Buffer.from(result.imageBase64, "base64").length, result.imageBytes);
+  assert.equal(result.clippedHeight, 5000);
+  assert.ok(result.reducedToFit);
+  assert.equal(result.mimeType, "image/jpeg");
+  assert.ok(result.scale > 0 && result.scale < 1);
+  assert.ok(result.warnings.some(w => /within 180 KB/.test(w)));
+  const tight = await renderCanvasSnapshot(deck, { maxImageBytes: 30_000 });
+  assert.ok(tight.imageBytes <= 30_000, `${tight.imageBytes}`);
 });

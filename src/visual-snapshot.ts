@@ -13,23 +13,34 @@ export interface SnapshotOptions {
   padding?: number;
   maxWidth?: number;
   maxHeight?: number;
+  /** Hard cap on the encoded picture, in raw bytes (default 180 000 ≈ 240 KB as base64). */
+  maxImageBytes?: number;
   timeoutMs?: number;
 }
 
+/** Raw picture bytes; ~240 KB once base64-encoded, so a snapshot reply stays well under 300 KB. */
+export const DEFAULT_MAX_IMAGE_BYTES = 180_000;
+
 export interface SnapshotDiagnostics {
   overflows: Array<{ id: string; scrollW: number; clientW: number; scrollH: number; clientH: number; preview: string }>;
-  lowContrast: Array<{ id: string; textColor: string; bgColor: string; ratio: number; preview: string }>;
+  lowContrast: Array<{ id: string; textColor: string; bgColor: string; ratio: number; required: number; preview: string }>;
   outOfBounds: Array<{ id: string } & Rect>;
 }
 
 export interface CanvasSnapshotResult {
-  pngBase64: string;
-  mimeType: "image/png";
+  imageBase64: string;
+  mimeType: "image/png" | "image/jpeg";
   width: number;
   height: number;
-  byteLength: number;
+  /** Encoded picture size in raw bytes (always <= the byte budget). */
+  imageBytes: number;
+  /** Page units actually captured vertically (the clip height). */
+  clippedHeight: number;
   clip: Rect;
+  /** Final scale used for the picture; below the requested scale when it had to shrink to fit the budget. */
   scale: number;
+  /** True when the picture was shrunk or re-encoded as JPEG to respect the byte budget. */
+  reducedToFit: boolean;
   diagnostics: SnapshotDiagnostics;
   elapsedMs: number;
   warnings: string[];
@@ -45,6 +56,19 @@ function clampClip({ x, y, w, h }: Rect, width: number, height: number): Rect {
   const bottom = Math.min(height, Math.ceil(y + h));
   if (right <= left || bottom <= top) throw new Error("The capture area does not intersect the page.");
   return { x: left, y: top, w: right - left, h: bottom - top };
+}
+
+function jpegSize(bytes: Buffer): { width: number; height: number } {
+  let i = 2;
+  while (i + 9 < bytes.length) {
+    if (bytes[i] !== 0xff) { i++; continue; }
+    const marker = bytes[i + 1]!;
+    if (marker >= 0xc0 && marker <= 0xcf && ![0xc4, 0xc8, 0xcc].includes(marker)) {
+      return { height: bytes.readUInt16BE(i + 5), width: bytes.readUInt16BE(i + 7) };
+    }
+    i += 2 + bytes.readUInt16BE(i + 2);
+  }
+  throw new Error("Could not read the picture size.");
 }
 
 function outputLimit(value: number | undefined, defaultValue: number) {
@@ -152,8 +176,13 @@ function measurePage({ width, height }: { width: number; height: number }) {
       const l1 = luminance(composite(fg, bg));
       const l2 = luminance(bg);
       const ratio = (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
-      if (ratio < 3) diagnostics.lowContrast.push({ id, textColor,
-        bgColor: `rgb(${bg.slice(0, 3).map(Math.round).join(", ")})`, ratio: Math.round(ratio * 100) / 100, preview });
+      // WCAG AA: 3:1 for large text (>= 24px, or >= 18.66px and bold), else 4.5:1.
+      const textStyle = getComputedStyle(colorNode);
+      const px = parseFloat(textStyle.fontSize) || 16;
+      const weight = Number(textStyle.fontWeight) || (/bold/i.test(textStyle.fontWeight) ? 700 : 400);
+      const required = px >= 24 || (px >= 18.66 && weight >= 700) ? 3 : 4.5;
+      if (ratio < required) diagnostics.lowContrast.push({ id, textColor,
+        bgColor: `rgb(${bg.slice(0, 3).map(Math.round).join(", ")})`, ratio: Math.round(ratio * 100) / 100, required, preview });
     }
   }
   return { diagnostics, bounds };
@@ -273,11 +302,31 @@ export async function renderCanvasSnapshot(deck: Deck, options: SnapshotOptions 
       clip = clampClip({ x: left - padding, y: top - padding, w: right - left + 2 * padding,
         h: bottom - top + 2 * padding }, width, height);
     }
-    const scale = Math.min(1, maxWidth / clip.w, maxHeight / clip.h);
-    const png = Buffer.from(await page.screenshot({ type: "png", captureBeyondViewport: true,
-      clip: { x: clip.x, y: clip.y, width: clip.w, height: clip.h, scale } }));
-    return { pngBase64: png.toString("base64"), mimeType: "image/png" as const, width: png.readUInt32BE(16),
-      height: png.readUInt32BE(20), byteLength: png.length, clip, scale, diagnostics,
-      elapsedMs: performance.now() - start, warnings: [...warnings] };
+    const requestedScale = Math.min(1, maxWidth / clip.w, maxHeight / clip.h);
+    const maxImageBytes = Math.max(10_000, Math.floor(options.maxImageBytes ?? DEFAULT_MAX_IMAGE_BYTES));
+    const shoot = async (scale: number, format: "png" | "jpeg", quality?: number) => {
+      const image = Buffer.from(await page.screenshot({ type: format, ...(quality ? { quality } : {}),
+        captureBeyondViewport: true, clip: { x: clip.x, y: clip.y, width: clip.w, height: clip.h, scale } }));
+      const size = format === "png" ? { width: image.readUInt32BE(16), height: image.readUInt32BE(20) } : jpegSize(image);
+      return { image, scale, format, ...size };
+    };
+    // Enforce a strict byte budget: crisp PNG first; when it is too big (photos,
+    // very tall pages) re-encode as JPEG at falling quality, then shrink the scale.
+    const minScale = Math.min(requestedScale, 128 / clip.w);
+    let shot = await shoot(requestedScale, "png");
+    for (const [quality, shrink] of [[80, 1], [62, 1], [45, 1], [45, 0.75], [40, 0.56], [35, 0.42]] as const) {
+      if (shot.image.length <= maxImageBytes) break;
+      shot = await shoot(Math.max(minScale, requestedScale * shrink), "jpeg", quality);
+    }
+    if (shot.image.length > maxImageBytes) {
+      throw new Error(`This page is too detailed to capture within ${Math.round(maxImageBytes / 1000)} KB. Capture a smaller region or a single layer instead.`);
+    }
+    const reducedToFit = shot.format !== "png" || shot.scale < requestedScale - 1e-9;
+    if (reducedToFit) warnings.add(shot.format === "jpeg"
+      ? `Picture re-encoded as JPEG at ${Math.round(shot.scale * 100)}% scale to stay within ${Math.round(maxImageBytes / 1000)} KB.`
+      : `Picture shrunk to ${Math.round(shot.scale * 100)}% scale to stay within ${Math.round(maxImageBytes / 1000)} KB.`);
+    return { imageBase64: shot.image.toString("base64"), mimeType: shot.format === "png" ? "image/png" as const : "image/jpeg" as const,
+      width: shot.width, height: shot.height, imageBytes: shot.image.length, clippedHeight: clip.h, clip, scale: shot.scale, reducedToFit,
+      diagnostics, elapsedMs: performance.now() - start, warnings: [...warnings] };
   }, { timeoutMs: deadline, queueTimeoutMs: deadline });
 }

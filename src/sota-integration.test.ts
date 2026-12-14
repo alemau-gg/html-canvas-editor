@@ -6,11 +6,13 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { CallToolResultSchema } from "@modelcontextprotocol/sdk/types.js";
 import { build } from "vite";
 import { createServer } from "../server.ts";
+import { noisePng } from "../tests/fixtures/noise-png.ts";
 import { boltonGuide } from "../tests/fixtures/bolton.ts";
 import { closeBlockCompiler } from "./block-compiler.ts";
 import { fitResult, resultBytes, RESULT_BUDGET_BYTES } from "./mcp-budget.ts";
 import { applyCanvasPatch, patchOpsSchema, type PatchOp } from "./patch.ts";
-import { inheritedStyleFor, patchResult, prepareBlocks } from "./patch-contract.ts";
+import { inheritedStyleFor, patchResult, prepareBlocks, UNPUBLISHED_OP_FIELDS } from "./patch-contract.ts";
+import { OP_EXAMPLES } from "./model-guides.ts";
 import { findChromiumExecutable } from "./pdf.ts";
 import { deckStore } from "./store.ts";
 import { defaultComponent, emptyDeck, emptySlide, type Deck } from "./types.ts";
@@ -40,14 +42,77 @@ const sc = (result: { structuredContent?: Record<string, unknown> }) => result.s
 const bolton = () => deckStore.create(boltonGuide(), "user");
 
 // ── Step 2: compact discovery schema ─────────────────────────────────────────
+/** Minimal validator for the portable JSON Schema subset the published schema uses. */
+function validate(schema: any, value: unknown, path: string): string[] {
+  const type = schema.type;
+  const fail = (m: string) => [`${path}: ${m}`];
+  if (type === "object") {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return fail("expected object");
+    const errors: string[] = [];
+    for (const key of schema.required ?? []) if (!(key in (value as object))) errors.push(`${path}.${key}: required`);
+    for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
+      if (!schema.properties?.[key]) { if (schema.additionalProperties === false) errors.push(`${path}.${key}: not allowed`); continue; }
+      errors.push(...validate(schema.properties[key], child, `${path}.${key}`));
+    }
+    return errors;
+  }
+  if (type === "array") {
+    if (!Array.isArray(value)) return fail("expected array");
+    return value.flatMap((item, i) => validate(schema.items ?? {}, item, `${path}[${i}]`));
+  }
+  if (type === "integer" ? !Number.isInteger(value) : type && typeof value !== type) return fail(`expected ${type}`);
+  if (schema.enum && !schema.enum.includes(value)) return fail(`${JSON.stringify(value)} not in enum`);
+  return [];
+}
+
+test("published patch_canvas schema is strictly closed, typed and in sync with the validator", async t => {
+  const { client } = await connect(t);
+  const schema = (await client.listTools()).tools.find(tool => tool.name === "patch_canvas")!.inputSchema as any;
+  // Every object that declares properties is closed; nothing is free-form.
+  const open: string[] = [];
+  const walk = (node: any, path: string) => {
+    if (!node || typeof node !== "object") return;
+    if (node.type === "object") {
+      if (!node.properties || node.additionalProperties !== false) open.push(path);
+      for (const [key, child] of Object.entries(node.properties ?? {})) walk(child, `${path}.${key}`);
+    }
+    if (node.items) walk(node.items, `${path}[]`);
+  };
+  walk(schema, "$");
+  assert.deepEqual(open, []);
+  const item = schema.properties.ops.items;
+  assert.equal(item.additionalProperties, false);
+  for (const key of ["place", "selector", "set", "style", "where", "region", "replaceText", "interaction"]) {
+    assert.equal(item.properties[key].additionalProperties, false, key);
+    assert.ok(Object.keys(item.properties[key].properties).length > 1, key);
+  }
+  // Every field the server accepts is published, or deliberately listed as unpublished.
+  const options = (patchOpsSchema.element as unknown as { options: Array<{ shape: Record<string, unknown> }> }).options;
+  const accepted = new Set(options.flatMap(o => Object.keys(o.shape)));
+  const missing = [...accepted].filter(k => !item.properties[k] && !UNPUBLISHED_OP_FIELDS.has(k));
+  assert.deepEqual(missing, []);
+  for (const key of Object.keys(item.properties)) assert.ok(accepted.has(key), `${key} is published but not accepted`);
+  // Every published field has a type and the documented examples validate against the published schema.
+  for (const [key, prop] of Object.entries<any>(item.properties)) assert.ok(prop.type, `${key} needs a type`);
+  for (const example of OP_EXAMPLES) assert.deepEqual(validate(item, example, "$"), [], JSON.stringify(example));
+  const request = { deckId: "deck-12345", expectedRevision: 3, ops: OP_EXAMPLES };
+  assert.deepEqual(validate(schema, request, "$"), []);
+  // Strict validators now reject typos and wrong types that the old free-form objects let through.
+  assert.match(validate(schema, { ...request, bogus: 1 }, "$").join(), /bogus: not allowed/);
+  assert.match(validate(schema, { deckId: "d", ops: [{ op: "add_element", place: { relativeTo: "a", position: "right_of", gapp: 1 } }] }, "$").join(), /gapp: not allowed/);
+  assert.match(validate(schema, { deckId: "d", ops: [{ op: "update_element", id: "a", set: { colour: "#fff" } }] }, "$").join(), /colour: not allowed/);
+  assert.match(validate(schema, { deckId: "d", ops: [{ op: "update_element", id: "a", style: { fontSize: "big" } }] }, "$").join(), /expected number/);
+  assert.match(validate(schema, { deckId: "d", ops: [{ op: "update_element", id: "a", selector: { txt: "x" } }] }, "$").join(), /txt: not allowed/);
+});
+
 test("patch_canvas publishes a compact, portable schema without internal fields", async t => {
   const { client } = await connect(t);
   const { tools } = await client.listTools();
   const schema = tools.find(tool => tool.name === "patch_canvas")!.inputSchema;
   const json = JSON.stringify(schema);
   t.diagnostic(`patch_canvas.inputSchema: ${json.length} chars ≈ ${Math.ceil(json.length / 4)} tokens`);
-  assert.ok(json.length < 14_000, `${json.length} chars`);
-  assert.ok(Math.ceil(json.length / 4) < 3_500);
+  assert.ok(json.length < 10_000, `${json.length} chars`);
+  assert.ok(Math.ceil(json.length / 4) < 2_500);
   assert.doesNotMatch(json, /compiledBlock/);
   // Strict-validator friendly: no refs, combinators, const or tuple items.
   assert.doesNotMatch(json, /"\$ref"|"oneOf"|"anyOf"|"allOf"|"const"|"prefixItems"|"\$defs"/);
@@ -225,6 +290,26 @@ test("snapshot_canvas returns a real PNG plus overflow, contrast and bounds diag
   const missing = await call("snapshot_canvas", { deckId: deck.id, componentId: "nope" });
   assert.equal(sc(missing).code, "target_error");
   assert.strictEqual(deckStore.get(deck.id!), deck);
+});
+
+test("snapshot_canvas on a tall photo-heavy multi-section page stays under 300 KB serialized", browserOnly, async t => {
+  const { call } = await connect(t);
+  const input = emptyDeck("Tall report");
+  input.width = 1200; input.height = 6000; input.mode = "free";
+  const png = noisePng(700);
+  input.slides[0].components = Array.from({ length: 6 }, (_, i) =>
+    ({ ...defaultComponent("image", 100, 100 + i * 950), id: `photo-${i}`, width: 1000, height: 900, src: png }));
+  const deck = deckStore.create(input, "user");
+  const result = await call("snapshot_canvas", { deckId: deck.id });
+  assert.ok(!result.isError, JSON.stringify(result.content).slice(0, 400));
+  const serialized = Buffer.byteLength(JSON.stringify(result));
+  t.diagnostic(`tall snapshot_canvas serialized payload: ${serialized} bytes`);
+  assert.ok(serialized < 300_000, `${serialized} bytes`);
+  assert.ok(resultBytes(result as never) < RESULT_BUDGET_BYTES);
+  const image = sc(result).image;
+  assert.ok(image.imageBytes <= 180_000 && image.reducedToFit === true);
+  assert.equal(image.clippedHeight, 6000);
+  assert.match(JSON.stringify(result.content), /Picture: (PNG|JPEG), \d+ bytes, scale/);
 });
 
 test("undo_canvas rolls back monotonically and notifies the live editor", async t => {

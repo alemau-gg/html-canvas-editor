@@ -464,6 +464,14 @@ export function estimateTextBox(c: SlideComponent) {
   }
   return { height: lines * lineHeight + padY, width: widest + padX, lines, lineHeight };
 }
+/**
+ * WCAG AA minimum contrast: 3:1 for large text (>= 24px, or >= 18.66px and bold),
+ * 4.5:1 for everything else.
+ */
+export function requiredContrast(fontSizePx: number, fontWeight: number | string = 400): 3 | 4.5 {
+  const weight = typeof fontWeight === "string" ? (fontWeight === "bold" ? 700 : Number(fontWeight) || 400) : fontWeight;
+  return fontSizePx >= 24 || (fontSizePx >= 18.66 && weight >= 700) ? 3 : 4.5;
+}
 export function textQualityWarnings(slide: Slide, c: SlideComponent): TextWarning[] {
   const out: TextWarning[] = [];
   if (hiddenByInteraction(c) || (c.type !== "text" && c.type !== "html" && c.type !== "input")) return out;
@@ -473,8 +481,9 @@ export function textQualityWarnings(slide: Slide, c: SlideComponent): TextWarnin
   const bg = fg && backdropColor(slide, c);
   if (fg && bg) {
     const ratio = contrastRatio(fg, bg);
-    if (ratio < 3) {
-      out.push({ id: c.id, kind: "contrast", message: `Low contrast: "${c.id}" (${JSON.stringify(text.slice(0, 40))}) is ${c.color} text on ${rgbHex(bg)} — ratio ${ratio.toFixed(2)}:1, below 3:1. Change the text colour or the fill behind it.` });
+    const required = requiredContrast(c.fontSize ?? 16, c.fontWeight ?? 400);
+    if (ratio < required) {
+      out.push({ id: c.id, kind: "contrast", message: `Low contrast: "${c.id}" (${JSON.stringify(text.slice(0, 40))}) is ${c.color} text on ${rgbHex(bg)} — ratio ${ratio.toFixed(2)}:1, below ${required}:1 (WCAG AA for ${required === 3 ? "large" : "normal"} text). Change the text colour or the fill behind it.` });
     }
   }
   if (c.type === "text") {

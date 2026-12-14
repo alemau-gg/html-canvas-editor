@@ -541,17 +541,17 @@ async function attachSnapshot(result: ToolResult, deck: Deck, options: SnapshotO
   const page = { width: slide.width ?? deck.width, height: slide.height ?? deck.height };
   const info = {
     deckId: deck.id, revision: deck.revision ?? 1, slideIndex, mode: options.mode ?? "full", dimensions: page,
-    image: { width: snap.width, height: snap.height, scale: snap.scale, clip: snap.clip, byteLength: snap.byteLength },
+    image: { width: snap.width, height: snap.height, scale: Math.round(snap.scale * 1000) / 1000, clip: snap.clip, imageBytes: snap.imageBytes, clippedHeight: snap.clippedHeight, format: snap.mimeType === "image/png" ? "png" : "jpeg", reducedToFit: snap.reducedToFit },
     diagnostics, ...(snap.warnings.length ? { renderWarnings: snap.warnings.slice(0, 6) } : {}), elapsedMs: Math.round(snap.elapsedMs),
   };
   const issues = [
     ...overflows.slice(0, 3).map(o => `overflow ${o.id} ("${o.preview.slice(0, 40)}")`),
-    ...lowContrast.slice(0, 3).map(o => `low contrast ${o.id} ${o.ratio.toFixed(2)}:1`),
+    ...lowContrast.slice(0, 3).map(o => `low contrast ${o.id} ${o.ratio.toFixed(2)}:1 (needs ${o.required}:1)`),
     ...outOfBounds.slice(0, 3).map(o => `out of bounds ${o.id}`),
   ];
   const summary = `${purpose === "preview" ? "Preview (simulated result)" : "Snapshot"} of page ${slideIndex} at revision ${info.revision}, ${page.width}×${page.height} page → ${snap.width}×${snap.height} picture. ` +
     `Diagnostics: ${overflows.length} overflows, ${lowContrast.length} low contrast, ${outOfBounds.length} out of bounds${issues.length ? `: ${issues.join("; ")}` : ""}.`;
-  result.content.push({ type: "image", data: snap.pngBase64, mimeType: "image/png" }, { type: "text", text: summary });
+  result.content.push({ type: "image", data: snap.imageBase64, mimeType: snap.mimeType }, { type: "text", text: summary + ` Picture: ${snap.mimeType === "image/png" ? "PNG" : "JPEG"}, ${snap.imageBytes} bytes, scale ${snap.scale.toFixed(2)}, ${snap.clippedHeight} page units tall${snap.reducedToFit ? " (reduced to fit the size budget)" : ""}.` });
   result.structuredContent = purpose === "preview" ? { ...result.structuredContent, preview: info } : { ...result.structuredContent, ...info };
   return true;
 }

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { defaultComponent, emptySlide, type SlideComponent } from "./types.ts";
-import { detectOverlaps, normalizeBlockOrigin, overlapArea, resolvePlacement, resolveSelector, shiftRegion, TargetError } from "./patch-layout.ts";
+import { detectOverlaps, requiredContrast, textQualityWarnings, normalizeBlockOrigin, overlapArea, resolvePlacement, resolveSelector, shiftRegion, TargetError } from "./patch-layout.ts";
 
 const label = (id: string, x: number, y: number, width = 100, height = 30): SlideComponent =>
   ({ ...defaultComponent("text", x, y), id, text: id, width, height });
@@ -57,4 +57,23 @@ test("column shifts use group minY and exclusions, move linked peers, expand the
   assert.deepEqual(new Set(shiftRegion(slide, spec)), new Set(["section", "c", "d", "e"]));
   assert.deepEqual(items.map(c => c.y), [0, 80, 125, 190, 210, 210, 140]);
   assert.equal(section.height, 250); // original 10px bottom padding is preserved
+});
+
+test("contrast warnings follow WCAG AA: 4.5:1 for normal text, 3:1 only for large text", () => {
+  const slide = { ...emptySlide(), background: "#ffffff" };
+  // #858585 on white is ~3.7:1.
+  const text = (id: string, fontSize: number, fontWeight?: number) =>
+    ({ ...label(id, 10, 10, 400, 80), color: "#858585", fontSize, ...(fontWeight ? { fontWeight } : {}) });
+  const kinds = (c: SlideComponent) => textQualityWarnings(slide, c).filter(w => w.kind === "contrast");
+  assert.equal(kinds(text("small", 14)).length, 1);
+  assert.match(kinds(text("small", 14))[0]!.message, /below 4\.5:1/);
+  assert.equal(kinds(text("large", 24)).length, 0);
+  assert.equal(kinds(text("bold-19", 19, 700)).length, 0);
+  assert.equal(kinds(text("semi-19", 19, 600)).length, 1);
+  assert.equal(kinds(text("bold-17", 17, 700)).length, 1);
+  assert.equal(requiredContrast(24), 3);
+  assert.equal(requiredContrast(18.66, "bold"), 3);
+  assert.equal(requiredContrast(18.5, 700), 4.5);
+  // Very low contrast still warns for large text.
+  assert.equal(kinds({ ...text("faint", 40), color: "#dddddd" }).length, 1);
 });
