@@ -1,9 +1,9 @@
 import { z } from "zod/v4";
 import { analyzeTableMembers, reconcileInlineHtmlStyle } from "./editor-helpers.ts";
 import { ensureDeckFontImports, normalizeFontCssOrder } from "./fonts.ts";
-import { decodeHtmlEntities, htmlToDeck, stripInlineTags } from "./html.ts";
+import { changePanel, decodeHtmlEntities, htmlToDeck, stripInlineTags } from "./html.ts";
 import {
-  ANIMATION_EFFECTS, arrowGeometry, defaultComponent, emptySlide, slideSize, syncArrowBounds, uid,
+  ANIMATION_EFFECTS, arrowGeometry, defaultComponent, emptySlide, linkFields, safeHref, slideSize, syncArrowBounds, uid,
   type Deck, type Slide, type SlideComponent,
 } from "./types.ts";
 
@@ -32,6 +32,27 @@ const whereSchema = z.strictObject({
 });
 const delta = z.strictObject({ dx: num.optional(), dy: num.optional(), dw: num.optional(), dh: num.optional() }).optional();
 
+const href = str.refine(value => !!safeHref(value), "Use http:, https:, mailto:, tel: or #anchor links only");
+const target = z.enum(["_blank", "_self"]);
+const active = z.boolean().optional();
+const tab = { tabGroup: id, tabId: id, active };
+const interaction = z.discriminatedUnion("kind", [
+  z.strictObject({ kind: z.literal("link"), href, target: target.optional() }),
+  z.strictObject({ kind: z.literal("scroll"), targetAnchor: id }),
+  z.strictObject({ kind: z.literal("slide"), slideIndex: index }),
+  z.strictObject({ kind: z.literal("copy"), text: str, feedback: str.optional() }),
+  z.strictObject({ kind: z.literal("toggle"), targetIds: z.array(id), open: z.boolean().optional(),
+    labelOpen: str.optional(), labelClosed: str.optional() }),
+  z.strictObject({ kind: z.literal("tab"), ...tab, panelIds: z.array(id).optional() }),
+  z.strictObject({ kind: z.literal("button"), actionLabel: str.optional() }),
+]);
+const controlMeta = z.strictObject({
+  controlKind: z.enum(["text", "password", "checkbox", "radio", "select", "textarea", "range", "color"]),
+  options: z.array(str).optional(), optionValues: z.array(str).optional(), value: str.optional(),
+  placeholder: str.optional(), checked: z.boolean().optional(), name: str.optional(), disabled: z.boolean().optional(),
+  readOnly: z.boolean().optional(), min: str.optional(), max: str.optional(), step: str.optional(),
+});
+
 // Keep the writable surface explicit. Never let a misspelled filter silently become a bulk edit.
 const props = {
   name: str.optional(), x: num.optional(), y: num.optional(), width: size.optional(), height: size.optional(),
@@ -51,7 +72,11 @@ const props = {
   x1: num.nullish(), x2: num.nullish(), y1: num.nullish(), y2: num.nullish(),
   arrowStyle: z.enum(["straight", "curved", "elbow"]).nullish(), arrowHeads: z.enum(["end", "both", "none"]).nullish(),
   arrowDash: z.enum(["solid", "dashed", "dotted"]).nullish(), arrowCurve: num.nullish(), strokeColor: opt, strokeWidth: size.nullish(),
-  href: opt, linkTarget: opt, anchorId: opt, interaction: z.union([str, z.record(str, z.unknown())]).nullish(),
+  href: href.nullish(), linkTarget: target.nullish(), anchorId: id.nullish(), anchorAliases: z.array(id).nullish(),
+  interaction: interaction.nullish(), interactionId: id.nullish(), hidden: z.boolean().nullish(),
+  disclosure: z.strictObject({ toggleId: id, hiddenWhenClosed: z.boolean().optional() }).nullish(),
+  tabPanel: z.strictObject(tab).nullish(), controlMeta: controlMeta.nullish(), controlDecoration: z.boolean().nullish(),
+  flow: z.strictObject({ top: num, height: num.nonnegative(), frameIds: z.array(id).optional() }).nullish(),
   table: matrix.optional(),
 };
 const set = z.strictObject(props).optional().describe("Properties to change. null clears optional fields; text replaces inline formatting. Use boxShadow and arrowHeads.");
@@ -66,7 +91,7 @@ const operation = z.discriminatedUnion("op", [
     shiftBelow: z.boolean().optional(), gap: z.number().nonnegative().optional(), groupId,
   }),
   z.strictObject({ op: z.literal("delete_elements"), ...page, ids: ids.optional(), groupId, region }),
-  z.strictObject({ op: z.literal("duplicate_elements"), ...page, ids, dx: num.optional(), dy: num.optional(), targetSlideIndex: index.optional() }),
+  z.strictObject({ op: z.literal("duplicate_elements"), ...page, ids, set, dx: num.optional(), dy: num.optional(), targetSlideIndex: index.optional() }),
   z.strictObject({ op: z.literal("reorder_elements"), ...page, ids, action: z.enum(["bring_forward", "send_backward", "bring_to_front", "send_to_back", "move_to"]), index: index.optional() }),
   z.strictObject({ op: z.literal("group_elements"), ...page, ids, groupId }),
   z.strictObject({ op: z.literal("ungroup_elements"), ...page, ids: ids.optional(), groupId }),
@@ -90,7 +115,7 @@ type Op<T extends PatchOp["op"]> = Extract<PatchOp, { op: T }>;
 type Changes = z.infer<typeof set>;
 type Filter = z.infer<typeof whereSchema>;
 // Metadata from richer clients is retained even when the current editor doesn't render it.
-export type Layer = SlideComponent & { richHtml?: string; href?: string; interaction?: unknown; anchorId?: string };
+export type Layer = SlideComponent & { richHtml?: string };
 export type PatchSummary = {
   op: PatchOp["op"]; created?: string[]; updated?: string[]; deleted?: string[];
   matches?: number; groupId?: string; blockHeight?: number;
@@ -101,7 +126,9 @@ export function matchesLayer(c: Layer, f: Filter): boolean {
   if (f.groupId && f.groupId !== c.groupId) return false;
   if (f.types && !f.types.includes(c.type) && !(c.type === "container" && f.types.includes("box"))
     && !(f.types.includes("table") && c.groupId?.startsWith("grp-table"))) return false;
-  if (f.query && ![c.id, c.name, c.text, c.richHtml, c.html, c.href, c.groupId].some(s => s?.toLowerCase().includes(f.query!.toLowerCase()))) return false;
+  if (f.query && ![c.id, c.name, c.text, c.richHtml, c.html, c.href, c.groupId, c.anchorId, ...(c.anchorAliases ?? []),
+    c.interactionId, c.interaction?.kind, c.controlMeta?.controlKind, c.controlMeta?.name, c.tabPanel?.tabId,
+    c.tabPanel?.tabGroup, c.disclosure?.toggleId, c.interaction && JSON.stringify(c.interaction)].some(s => s?.toLowerCase().includes(f.query!.toLowerCase()))) return false;
   const r = f.region;
   if (r && (c.x + c.width < (r.minX ?? -Infinity) || c.x > (r.maxX ?? Infinity)
     || c.y + c.height < (r.minY ?? -Infinity) || c.y > (r.maxY ?? Infinity))) return false;
@@ -132,14 +159,22 @@ function requireIds(layers: SlideComponent[], requested?: string[]) {
     available.delete(key);
   }
 }
-function withoutScripts(html: string): string {
+function withoutScripts(html: string, inspectActions = false): string {
   const clean = html.replace(/<script\b[\s\S]*?(?:<\/script\s*>|$)/gi, "");
   check(!/<\s*\/?\s*script\b/i.test(clean), "Malformed script tag; provide script-free HTML");
-  return clean;
+  // The inert fragment parser can infer known actions from literal onclick
+  // values. Other markup edits have no such step and must discard them here.
+  return clean.replace(/<[a-z][\w:-]*\b(?:[^>"']|"[^"]*"|'[^']*')*>/gi, tag => {
+    const stripped = tag.replace(/(?:\s|\/)(on[\w:-]+|srcdoc)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi,
+      (attr, key) => inspectActions && key.toLowerCase() === "onclick" && !/^<svg\b/i.test(tag) ? attr : "");
+    return stripped.replace(/(\s(?:href|data-href|formaction))\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi,
+      (attr, _, d, s, u) => safeHref(decodeHtmlEntities(d ?? s ?? u)) ? attr : "");
+  });
 }
 function move(c: SlideComponent, dx: number, dy: number) {
   c.x += dx;
   c.y += dy;
+  if (c.flow) c.flow.top += dy;
   if (c.type === "arrow") {
     if (c.x1 != null) c.x1 += dx;
     if (c.x2 != null) c.x2 += dx;
@@ -150,7 +185,28 @@ function move(c: SlideComponent, dx: number, dy: number) {
 }
 
 function edit(c: Layer, changes: Changes, d: z.infer<typeof delta> = {}) {
-  const { table, ...p } = changes ?? {};
+  const { table, ...p } = structuredClone(changes ?? {});
+  // A layer has one click action. Keep both representations in sync when a
+  // client sets just href, just interaction, or clears either side of a link.
+  const a = p.interaction;
+  if (a !== undefined || p.href !== undefined || (p.linkTarget !== undefined && (c.href || c.interaction?.kind === "link"))) {
+    const url = a?.kind === "link" ? a.href : a?.kind === "scroll" ? `#${a.targetAnchor}`
+      : a ? null : p.href !== undefined ? p.href : a === null ? null : c.href ?? (c.interaction?.kind === "link" ? c.interaction.href : null);
+    if (url) {
+      const fields = linkFields(url, a?.kind === "link" && a.target ? a.target : p.linkTarget === undefined ? c.linkTarget : p.linkTarget);
+      check(fields.href, "Invalid link or section");
+      Object.assign(p, fields);
+      if (p.interaction?.kind === "scroll" || changes?.linkTarget === null) {
+        p.linkTarget = null;
+        if (p.interaction?.kind === "link") delete p.interaction.target;
+      }
+    } else {
+      p.href = p.linkTarget = null;
+      if (a === undefined && (c.interaction?.kind === "link" || c.interaction?.kind === "scroll")) p.interaction = null;
+    }
+    if (p.interaction === null && p.interactionId === undefined) p.interactionId = null;
+    if (p.interaction !== undefined && p.interaction?.kind !== "toggle" && p.interaction?.kind !== "tab" && !p.flow) p.flow = null;
+  }
   check(!table, "Use update_table or set.table on a single table");
   if (p.shadow !== undefined) p.boxShadow = p.shadow;
   if (p.boxShadow !== undefined && changes?.shadow === undefined) p.shadow = null;
@@ -183,6 +239,7 @@ function edit(c: Layer, changes: Changes, d: z.infer<typeof delta> = {}) {
     if (value === null) Reflect.deleteProperty(c, key);
     else if (value !== undefined) Reflect.set(c, key, value);
   }
+  if (c.flow && p.flow === undefined) c.flow.top += c.y - old.y;
   c.width += d.dw ?? 0;
   c.height += d.dh ?? 0;
   check(c.width > 0 && c.height > 0 && Number.isFinite(c.width + c.height), `Invalid size for ${c.id}`);
@@ -244,13 +301,31 @@ function replaceText(layers: Layer[], op: Op<"find_replace">) {
 }
 
 function copies(layers: SlideComponent[], dx = 0, dy = 0) {
+  // Remap references within this copy only: links to outside layers stay live.
+  const ids = new Map(layers.map(c => [c.id, uid(c.type)]));
   const groups = new Map<string, string>();
-  return structuredClone(layers).map(c => {
-    c.id = uid(c.type);
-    if (c.groupId) {
-      if (!groups.has(c.groupId)) groups.set(c.groupId, uid(c.groupId.startsWith("grp-table") ? "grp-table" : "grp"));
-      c.groupId = groups.get(c.groupId);
+  const actions = new Map<string, string>();
+  const tabs = new Map<string, string>();
+  for (const c of layers) {
+    if (c.groupId) groups.set(c.groupId, uid(c.groupId.startsWith("grp-table") ? "grp-table" : "grp"));
+    if (c.interactionId) actions.set(c.interactionId, uid("action"));
+    if (c.tabPanel) tabs.set(c.tabPanel.tabGroup, uid("tabs"));
+  }
+  const remap = (key: string) => ids.get(key) ?? key;
+  return layers.map(layer => {
+    const c = structuredClone(layer);
+    c.id = remap(c.id);
+    if (c.groupId) c.groupId = groups.get(c.groupId);
+    if (c.interactionId) c.interactionId = actions.get(c.interactionId);
+    if (c.disclosure) c.disclosure.toggleId = actions.get(c.disclosure.toggleId) ?? remap(c.disclosure.toggleId);
+    if (c.flow?.frameIds) c.flow.frameIds = c.flow.frameIds.map(remap);
+    const a = c.interaction;
+    if (a?.kind === "toggle") a.targetIds = a.targetIds.map(remap);
+    if (a?.kind === "tab") {
+      a.tabGroup = tabs.get(a.tabGroup) ?? a.tabGroup;
+      if (a.panelIds) a.panelIds = a.panelIds.map(remap);
     }
+    if (c.tabPanel) c.tabPanel.tabGroup = tabs.get(c.tabPanel.tabGroup)!;
     move(c, dx, dy);
     return c;
   });
@@ -367,16 +442,17 @@ function shift(deck: Deck, slide: Slide, from: number, dy: number, dx = 0, to = 
 }
 
 function insertBlock(deck: Deck, slide: Slide, op: Op<"insert_html_block">) {
-  const html = withoutScripts(op.html).trim();
+  const html = withoutScripts(op.html, true).trim();
   check(html, "Supply a nonempty script-free block");
   // An absolute wrapper removes the document parser's default page margins and
   // establishes a local containing block for percentages and positioned children.
   const parsed = htmlToDeck(`<body style="width:${op.width}px"><div style="position:absolute;left:0;top:0;width:${op.width}px;${op.height ? `height:${op.height}px` : ""}">${html}</div></body>`);
   check(parsed.slides.length === 1, "Insert one HTML fragment, not multiple slides");
   const layers = copies(parsed.slides[0].components, op.x, op.y);
+  for (const c of layers) if (c.html) c.html = withoutScripts(c.html);
   check(layers.length, "Block has no visible content");
   if (op.groupId) for (const c of layers) c.groupId = op.groupId;
-  const blockHeight = layers.reduce((max, c) => Math.max(max, c.y + c.height - op.y), op.height ?? 0);
+  const blockHeight = layers.filter(c => !c.hidden).reduce((max, c) => Math.max(max, c.y + c.height - op.y), op.height ?? 0);
   const updated = op.shiftBelow ? shift(deck, slide, op.y, blockHeight + (op.gap ?? 24)) : [];
   if (deck.mode !== "slide") slide.height = Math.max(slideSize(deck, slide).height, op.y + blockHeight);
   slide.components.push(...layers);
@@ -477,7 +553,23 @@ function applyOne(deck: Deck, op: PatchOp): Omit<PatchSummary, "op"> {
           }
         }));
       }
+      // A painted button can span a frame, label and icon. Apply only its
+      // click behavior to peers; never copy the label or geometry onto them.
+      const { href, linkTarget, interaction } = props;
+      if (props.interactionId === undefined && (href !== undefined || linkTarget !== undefined || interaction !== undefined)) {
+        const shared = new Set(chosen.map(c => c.interactionId).filter(Boolean));
+        const direct = new Set(chosen);
+        for (const c of all) if (shared.has(c.interactionId) && !direct.has(c)) {
+          edit(c, { href, linkTarget, interaction });
+          updated.add(c.id);
+        }
+      }
       for (const c of chosen) {
+        const prior = c.interaction;
+        if ((interaction?.kind === "toggle" && prior?.kind === "toggle" && interaction.open !== undefined && interaction.open !== prior.open) ||
+            (interaction?.kind === "tab" && prior?.kind === "tab" && interaction.active && !prior.active)) {
+          changePanel(deck.slides.find(s => s.components.includes(c))!, c);
+        }
         edit(c, props, op.delta);
         updated.add(c.id);
       }
@@ -499,6 +591,7 @@ function applyOne(deck: Deck, op: PatchOp): Omit<PatchSummary, "op"> {
       }
       if (op.op === "duplicate_elements") {
         const added = copies(selection, op.dx ?? 24, op.dy ?? 24);
+        if (op.set) for (const c of added) edit(c, op.set);
         at(deck, op.targetSlideIndex ?? pageIndex).components.push(...added);
         return { created: keys(added) };
       }

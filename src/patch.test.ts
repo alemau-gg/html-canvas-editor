@@ -236,7 +236,7 @@ test("MCP read_canvas combines filters, returns full requested layer JSON and pr
   const call = await connect(t);
   const input = fixture();
   input.slides.push(emptySlide());
-  const detail = { ...layers(input)[0], id: "precise", groupId: "chapter", text: "rich".repeat(140), richHtml: "<b>special</b>", href: "#details", interaction: { action: "jump" }, borderColor: "#000", boxShadow: "0 0 1px #fff" };
+  const detail = { ...layers(input)[0], id: "precise", groupId: "chapter", text: "rich".repeat(140), richHtml: "<b>special</b>", href: "#details", interaction: { kind: "scroll" as const, targetAnchor: "details" }, borderColor: "#000", boxShadow: "0 0 1px #fff" };
   layers(input, 1).push(detail, defaultComponent("image", 10, 10));
   const deck = deckStore.create(input, "user");
   const deckId = deck.id!;
@@ -316,4 +316,133 @@ test("MCP reads oversized Unicode component details without truncation or Chat V
     if (detailOffset !== undefined) assert.equal(detailOffset, json.length);
   } while (detailOffset !== undefined);
   assert.deepEqual(JSON.parse(json), layers(input)[0]);
+});
+
+test("read_canvas exposes compact searchable actions and lossless details across 250 interactive layers", async t => {
+  const call = await connect(t);
+  const deck = fixture(250);
+  const examples: Partial<Layer>[] = [
+    { interaction: { kind: "link", href: "https://example.org/resource", target: "_blank" } },
+    { interaction: { kind: "scroll", targetAnchor: "chapter" } },
+    { interaction: { kind: "copy", text: "long copy payload".repeat(30) } },
+    { interaction: { kind: "tab", tabId: "chart", tabGroup: "view", panelIds: ["t4"] } },
+    { tabPanel: { tabGroup: "view", tabId: "chart" }, hidden: true },
+    { interactionId: "fold", interaction: { kind: "toggle", targetIds: ["t6"] }, flow: { top: 10, height: 90 } },
+    { disclosure: { toggleId: "fold", hiddenWhenClosed: true }, hidden: true },
+    { interaction: { kind: "button", actionLabel: "Learn" }, anchorAliases: ["intro"], anchorId: "chapter" },
+    { controlMeta: { controlKind: "select", options: ["A", "B"], optionValues: ["1", "2"], value: "2" } },
+  ];
+  layers(deck).forEach((c, i) => Object.assign(c, examples[i % examples.length]));
+  const { id: deckId } = deckStore.create(deck, "user");
+  const read = await call("read_canvas", { deckId });
+  assert.equal(read.structuredContent?.total, 250);
+  assert.ok(bytes(read) < 25_000);
+  t.diagnostic(`250 interactive layers: ${bytes(read)} bytes; returned ${read.structuredContent?.returned}`);
+  const summary = JSON.stringify(read.content);
+  for (const cue of ["action=link", "to=#chapter", "action=copy", "tab=chart", "panel=chart", "action=toggle", "disclosure", "action=button", "control=select"]) {
+    assert.ok(summary.includes(cue), cue);
+  }
+  assert.doesNotMatch(summary, /long copy payload/);
+  const sample = layers(deck).slice(0, examples.length);
+  const detail = await call("read_canvas", { deckId, componentIds: sample.map(c => c.id) });
+  assert.deepEqual(detail.structuredContent?.components, sample);
+  for (const query of ["INTRO", "resource", "select", "fold", "chart"]) {
+    assert.ok((await call("read_canvas", { deckId, query })).structuredContent?.total);
+  }
+});
+
+test("patch_canvas edits painted buttons together, validates both link representations and clears stale actions", async t => {
+  const call = await connect(t);
+  const deck = fixture();
+  for (const c of layers(deck).slice(0, 2)) Object.assign(c, { interactionId: "btn", interaction: { kind: "button" } });
+  const initial = deckStore.create(deck, "user");
+  const deckId = initial.id!;
+  for (const href of ["javascript:bad()", "data:text/html,bad", "vbscript:bad", "file:///test"]) {
+    for (const set of [{ href }, { interaction: { kind: "link", href } }]) {
+      const bad = await call("patch_canvas", { deckId, ops: [
+        { op: "update_element", id: "t0", set: { text: "Should roll back" } },
+        { op: "bulk_update", where: {}, set },
+      ] });
+      assert.equal(bad.isError, true);
+      assert.strictEqual(deckStore.get(deckId), initial);
+    }
+  }
+  for (const href of ["http://example.org", "https://example.org", "mailto:a@example.org", "tel:+123", "#section"]) {
+    const result = await call("patch_canvas", { deckId, ops: [{ op: "update_element", id: "t1", set: { text: "Go", href } }] });
+    assert.ok(!result.isError);
+    const [frame, label] = layers(deckStore.get(deckId)!);
+    assert.equal(frame.text, "Revenue 0");
+    assert.equal(label.text, "Go");
+    assert.equal(frame.href, href);
+    assert.deepEqual(frame.interaction, label.interaction);
+    assert.equal(frame.interaction?.kind, href.startsWith("#") ? "scroll" : "link");
+  }
+  const result = patch(deckStore.get(deckId)!,
+    { op: "duplicate_elements", ids: ["t1"], set: { interaction: { kind: "link", href: "tel:123", target: "_self" } } },
+    { op: "update_element", id: "t0", set: { href: null } });
+  assert.equal(layers(result).at(-1)?.href, "tel:123");
+  assert.equal(layers(result).at(-1)?.linkTarget, "_self");
+  assert.ok(layers(result).slice(0, 2).every(c => !c.href && !c.linkTarget && !c.interaction && !c.interactionId));
+});
+
+test("interactive field sets, independent duplicates, and explicit nulls round-trip through patch operations", () => {
+  const deck = patch(fixture(),
+    { op: "add_element", element: { type: "text", id: "show", interactionId: "fold", anchorId: "top", anchorAliases: ["start"],
+      interaction: { kind: "toggle", targetIds: ["t0"], open: false }, flow: { top: 50, height: 40, frameIds: ["t1"] } } },
+    { op: "update_element", id: "t0", set: { disclosure: { toggleId: "fold" }, hidden: true } },
+    { op: "update_element", id: "t2", set: { interaction: { kind: "tab", tabGroup: "g", tabId: "a", panelIds: ["t3"] } } },
+    { op: "update_element", id: "t3", set: { tabPanel: { tabGroup: "g", tabId: "a" }, controlDecoration: true,
+      controlMeta: { controlKind: "radio", checked: true, name: "options" } } },
+    { op: "duplicate_elements", ids: ["show", "t0", "t1", "t2", "t3"], dy: 400 });
+  const [body, frame, tab, panel, toggle] = layers(deck).slice(5);
+  assert.equal(toggle.flow?.top, 450);
+  assert.deepEqual(toggle.flow?.frameIds, [frame.id]);
+  assert.notEqual(toggle.interactionId, "fold");
+  assert.equal(body.disclosure?.toggleId, toggle.interactionId);
+  assert.deepEqual(toggle.interaction, { kind: "toggle", open: false, targetIds: [body.id] });
+  assert.equal(tab.interaction?.kind, "tab");
+  assert.deepEqual(tab.interaction.panelIds, [panel.id]);
+  assert.equal(tab.interaction.tabGroup, panel.tabPanel?.tabGroup);
+  assert.notEqual(tab.interaction.tabGroup, "g");
+  assert.equal(panel.controlMeta?.checked, true);
+  const cleared = patch(deck, { op: "bulk_update", where: {}, set: { anchorId: null, anchorAliases: null, interaction: null,
+    interactionId: null, hidden: null, disclosure: null, tabPanel: null, flow: null, controlMeta: null, controlDecoration: null } });
+  for (const c of layers(cleared)) assert.ok(!c.interaction && !c.flow && !c.tabPanel && !c.disclosure && !c.controlMeta && !c.anchorId && !c.anchorAliases);
+});
+
+test("insert_html_block retains safe links, disclosures, tabs, copies and controls without imported scripts", () => {
+  const deck = patch(fixture(0), { op: "insert_html_block", x: 50, y: 120, width: 500, html: `
+    <a href="https://example.org">Read</a><button data-href="#answer">Jump</button>
+    <details><summary>Question</summary><p id="answer">Answer</p></details>
+    <button onclick="navigator.clipboard.writeText('Hello')">Copy</button>
+    <div role="tablist"><button role="tab" aria-controls="one" aria-selected="true">First</button>
+    <button role="tab" aria-controls="two">Second</button></div>
+    <div id="one">Overview</div><div id="two" hidden>More</div>
+    <select><option value="a">A</option><option value="b" selected>B</option></select>
+    <input type="checkbox" checked><input type="password" value="sensitive"><textarea>Notes</textarea>
+    <button onclick="window.__xss=1">Custom</button><script>window.__xss=2</script>
+    <a href="javascript:bad()">No</a><p onmouseover="window.__xss=3">Plain</p>` });
+  const list = layers(deck);
+  const find = (text: string) => list.find(c => c.text === text)!;
+  assert.doesNotMatch(JSON.stringify(deck), /sensitive|__xss|onclick|onmouseover|<script|javascript:/i);
+  assert.equal(find("Read").href, "https://example.org");
+  assert.deepEqual(find("Jump").interaction, { kind: "scroll", targetAnchor: "answer" });
+  assert.equal(find("Custom").interaction?.kind, "button");
+  assert.deepEqual(find("Copy").interaction, { kind: "copy", text: "Hello" });
+  const toggle = find("Question");
+  assert.ok(toggle.interaction?.kind === "toggle" && toggle.interaction.targetIds.includes(find("Answer").id));
+  assert.ok(toggle.flow!.top > 120 && find("Answer").hidden);
+  assert.equal(find("Answer").anchorId, "answer");
+  const second = find("Second");
+  assert.ok(second.interaction?.kind === "tab" && second.interaction.panelIds?.includes(find("More").id));
+  assert.equal(find("More").y, find("Overview").y);
+  assert.ok(find("More").hidden);
+  const opened = patch(deck, { op: "update_element", id: toggle.id, set: { interaction: { ...toggle.interaction, open: true } } },
+    { op: "update_element", id: second.id, set: { interaction: { ...second.interaction, active: true } } });
+  assert.ok(layers(opened).filter(c => ["Answer", "More"].includes(c.text ?? "")).every(c => !c.hidden));
+  const controls = list.map(c => c.controlMeta).filter(Boolean);
+  assert.deepEqual(controls.map(c => c?.controlKind), ["select", "checkbox", "password", "textarea"]);
+  assert.equal(controls[0]?.value, "b");
+  assert.equal(controls[1]?.checked, true);
+  assert.equal(controls[3]?.value, "Notes");
 });

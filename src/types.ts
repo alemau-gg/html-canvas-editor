@@ -20,7 +20,7 @@ export type ComponentInteraction =
   | { kind: "copy"; text: string; feedback?: string }
   | { kind: "toggle"; targetIds: string[]; open?: boolean; labelOpen?: string; labelClosed?: string }
   | { kind: "tab"; tabGroup: string; tabId: string; active?: boolean; panelIds?: string[] }
-  | { kind: "button"; actionLabel?: string; originalHandler?: string };
+  | { kind: "button"; actionLabel?: string };
 
 export type ControlMeta = {
   controlKind: "text" | "password" | "checkbox" | "radio" | "select" | "textarea" | "range" | "color";
@@ -377,7 +377,7 @@ export function defaultComponent(
       height: SLIDE_HEIGHT,
       x: 0,
       y: 0,
-      html: "<div>Imported HTML</div>",
+      html: "<div>Imported content</div>",
     };
   }
 

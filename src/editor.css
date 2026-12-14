@@ -131,7 +131,7 @@ textarea:focus-visible {
   border-bottom: 1px solid var(--line);
   background: var(--bg);
   position: relative;
-  z-index: 20;
+  z-index: 40; /* Keep Export above the pinned Style panel. */
 }
 
 .topbar-left {

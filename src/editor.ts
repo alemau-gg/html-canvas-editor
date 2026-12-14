@@ -211,19 +211,29 @@ export class SlideEditor {
   }
 
   setDeck(deck: Deck, status = "Loaded") {
-    // A different deck arrived (host tool result): stop presenting the old one.
-    this.presenter?.close();
+    const live = !!deck.id && deck.id === this.deck.id && deck.mode === this.deck.mode && !needsFlatten(deck);
+    const previous = this.deck;
+    const page = live ? deck.slides.findIndex(s => s.id === this.current().id) : -1;
+    const preview = live && this.presenter instanceof InteractivePreview ? this.presenter : null;
+    if (!preview) this.presenter?.close();
     this.finishTextEdit();
     this.deck = snapshot(deck);
     prepareDeckFonts(this.deck);
     ensureFontStyles(this.deck.fontCss);
     this.committed = snapshot(this.deck);
-    this.slideIndex = 0;
-    this.selectedId = null;
+    this.slideIndex = Math.max(0, page);
+    const visible = new Set(page < 0 ? [] : this.current().components.filter(c => !c.hidden).map(c => c.id));
+    this.selectedIds = this.selectedIds.filter(id => visible.has(id));
+    if (this.hoveredId && !visible.has(this.hoveredId)) this.hoveredId = null;
+    // Rebuild handlers bound to the old layer objects even if a Style field has focus.
+    const focused = this.el("props").contains(document.activeElement) ? document.activeElement?.id : undefined;
+    this.el("props").replaceChildren();
     this.history = [];
     this.future = [];
     this.status = status;
     this.render();
+    if (focused && live) document.getElementById(focused)?.focus({ preventScroll: true });
+    preview?.refresh(snapshot(this.deck), previous);
     void this.flattenImported();
   }
 

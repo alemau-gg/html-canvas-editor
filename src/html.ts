@@ -1009,7 +1009,7 @@ function parseExportedDeck(html: string): Deck | null {
       const extraSlide = extractApproxSlideFromDocument(extraMarkup, slides.length, stylesheet, slide.background, {}, false);
       const maxExistingBottom = slide.components.reduce((m, c) => Math.max(m, c.y + c.height), 40);
       for (const extraComp of extraSlide.components) {
-        if (extraComp.type === "html" && extraComp.name === "Imported HTML") continue;
+        if (extraComp.type === "html" && extraComp.name === "Imported content") continue;
         const rawNodeStyle = nonExportedNodes.length === 1 ? (nonExportedNodes[0]?.attrs.style ?? "") : "";
         if (!/\bposition\s*:\s*(?:absolute|fixed)\b/i.test(rawNodeStyle)) {
           extraComp.y += maxExistingBottom - 20;
@@ -2881,26 +2881,122 @@ function extractApproxSlideFromDocument(
     }
   };
 
+  // The server cannot rely on a later browser flatten: patches discard rawHtml.
+  // Index only panels with a real trigger, leaving unrelated hidden nodes out.
+  const actions = new Map<HtmlNode, InteractiveFields>();
+  const panels = new Map<HtmlNode, InteractiveFields>();
+  const tabs = new Map<string, InteractiveFields[]>();
+  const localIds = buildIdIndex(parsedNodes);
+  const namedPanels = new Map<string, HtmlNode>();
+  const indexPanels = (node: HtmlNode) => {
+    const key = node.attrs["data-tab-panel"] || node.attrs["data-panel"] || node.attrs["aria-labelledby"];
+    if (key) namedPanels.set(key, node);
+    for (const child of node.children) if (typeof child !== "string") indexPanels(child);
+  };
+  if (slideNode) indexPanels(slideNode);
+  const indexActions = (node: HtmlNode, group: string) => {
+    if (NON_VISUAL_TAGS.has(node.tag)) return;
+    const attrs = node.attrs;
+    if (node.tag === "details") {
+      const summary = node.children.find((c): c is HtmlNode => typeof c !== "string" && c.tag === "summary");
+      if (summary) {
+        // Group even bare text into a measurable panel immediately below the summary.
+        const children = node.children.filter(c => c !== summary);
+        const innerHtml = children.map(c => typeof c === "string" ? c : c.outerHtml).join("");
+        const body: HtmlNode = { tag: "div", attrs: {}, rawAttrs: "", children, innerHtml, outerHtml: innerHtml };
+        const fields: InteractiveFields = { interactionId: uid("action"),
+          interaction: { kind: "toggle", open: "open" in attrs, targetIds: [] } };
+        actions.set(summary, fields);
+        panels.set(body, fields);
+        node.children = [summary, body];
+      }
+    }
+    if (!actions.has(node) && (["a", "button", "input", "summary"].includes(node.tag) ||
+        Object.keys(attrs).some(k => /^(?:onclick|role|data-href|data-tab|data-copy|data-clipboard-text|data-toggle|aria-expanded)$/.test(k)))) {
+      const copy = attrs["data-clipboard-target"] || attrs["data-copy"];
+      const source = copy?.startsWith("#") && localIds.get(copy.slice(1));
+      const fields = detectInteraction(node.tag, source ? { ...attrs, "data-copy": stripTags(source.innerHtml) } : attrs,
+        stripTags(node.innerHtml) || attrs.value || "", "", group);
+      const a = fields.interaction;
+      if (a) {
+        fields.interactionId = uid("action");
+        actions.set(node, fields);
+        if (a.kind === "tab") {
+          const panel = localIds.get(a.panelIds![0]) ?? localIds.get("panel-" + a.tabId)
+            ?? namedPanels.get(a.tabId) ?? namedPanels.get(attrs.id);
+          if (panel) panels.set(panel, fields);
+          a.panelIds = [];
+          const peers = tabs.get(a.tabGroup) ?? [];
+          peers.push(fields);
+          tabs.set(a.tabGroup, peers);
+        } else if (a.kind === "toggle") {
+          for (const key of a.targetIds) {
+            const panel = localIds.get(key);
+            if (panel) panels.set(panel, fields);
+          }
+          a.targetIds = [];
+        }
+      }
+    }
+    const nextGroup = attrs["data-tab-group"] || attrs.id || (attrs.role === "tablist" ? uid("tabs") : group);
+    for (const child of node.children) if (typeof child !== "string") indexActions(child, nextGroup);
+  };
+  if (slideNode) indexActions(slideNode, "tabs");
+  for (const peers of tabs.values()) {
+    const first = peers[0].interaction;
+    if (first?.kind === "tab" && !peers.some(p => p.interaction?.kind === "tab" && p.interaction.active)) first.active = true;
+  }
+  const triggers = new Map<InteractiveFields, SlideComponent[]>();
+  const panelLayouts = new Map<InteractiveFields, { layers: SlideComponent[]; height: number; top: number }>();
   const remember = (node: HtmlNode, start: number) => {
-    if (!node.attrs.id && !["a", "button", "input", "summary"].includes(node.tag) &&
-        !Object.keys(node.attrs).some(k => /^(?:onclick|role|data-href|data-tab|data-copy|data-toggle|aria-expanded)$/.test(k))) return;
-    const fields = detectInteraction(node.tag, node.attrs, stripTags(node.innerHtml));
-    if (!node.attrs.id && !fields.interaction) return;
-    const layers = slide.components.slice(start);
-    if (fields.interaction) {
-      fields.interactionId = uid("action");
-      for (const layer of layers) if (!layer.interaction) Object.assign(layer, fields);
+    const fields = actions.get(node);
+    const first = slide.components[start];
+    if (!first) return;
+    if (fields) {
+      const layers = slide.components.slice(start).filter(c => !c.interaction);
+      for (const layer of layers) Object.assign(layer, fields);
+      triggers.set(fields, layers);
     }
-    if (node.attrs.id && layers.length) {
-      if (!layers[0].anchorId) layers[0].anchorId = node.attrs.id;
-      else (layers[0].anchorAliases ??= []).push(node.attrs.id);
+    if (node.attrs.id) {
+      if (!first.anchorId) first.anchorId = node.attrs.id;
+      else (first.anchorAliases ??= []).push(node.attrs.id);
     }
+    if (node.tag === "input" || node.tag === "textarea") {
+      const { name, placeholder, value, min, max, step } = node.attrs;
+      const type = node.tag === "textarea" ? "textarea" : node.attrs.type?.toLowerCase();
+      if (["button", "submit", "reset", "file", "image", "hidden"].includes(type)) return;
+      const controlKind = type === "checkbox" || type === "radio" || type === "range" || type === "color" ||
+        type === "password" || type === "textarea" ? type : "text";
+      first.controlMeta = { controlKind, name, placeholder, min, max, step, checked: "checked" in node.attrs,
+        disabled: "disabled" in node.attrs, readOnly: "readonly" in node.attrs,
+        value: type === "password" ? undefined : type === "textarea" ? unescapeHtml(node.innerHtml) : value };
+    }
+    if (first.controlMeta) for (const c of slide.components.slice(start + 1)) c.controlDecoration = true;
   };
 
   const walkNode = (...args: Parameters<typeof layoutNode>): number => {
     const start = slide.components.length;
     const height = layoutNode(...args);
-    remember(args[0], start);
+    const node = args[0];
+    remember(node, start);
+    const fields = panels.get(node);
+    const a = fields?.interaction;
+    if (fields && (a?.kind === "toggle" || a?.kind === "tab")) {
+      const layers = slide.components.slice(start);
+      const open = a.kind === "toggle" ? a.open : a.active;
+      for (const c of layers) {
+        if (a.kind === "toggle") {
+          a.targetIds.push(c.id);
+          c.disclosure = { toggleId: fields.interactionId!, hiddenWhenClosed: true };
+        } else {
+          a.panelIds!.push(c.id);
+          c.tabPanel = { tabGroup: a.tabGroup, tabId: a.tabId, active: a.active };
+        }
+        c.hidden = !open;
+      }
+      panelLayouts.set(fields, { layers, top: args[3].y * scaleY, height: (height + (height ? 8 : 0)) * scaleY });
+      if (!open) return 0;
+    }
     return height;
   };
   const layoutNode = (
@@ -2917,7 +3013,7 @@ function extractApproxSlideFromDocument(
 
     const parentNode = ancestors[ancestors.length - 1];
     const style = computeNodeStyle(node, ancestors, parentStyle, stylesheet);
-    if (isHiddenNode(node, style, parentNode)) {
+    if (!panels.has(node) && isHiddenNode(node, style, parentNode)) {
       return 0;
     }
 
@@ -3027,7 +3123,8 @@ function extractApproxSlideFromDocument(
           svgMarkup = svgMarkup.replace(/^(<svg\b[^>]*>)/i, `$1<defs>${defsToInline.join("")}</defs>`);
         }
       }
-      svgMarkup = svgMarkup.replace(/currentcolor/gi, resolvedColor);
+      svgMarkup = svgMarkup.replace(/currentcolor/gi, resolvedColor)
+        .replace(/(?:\s|\/)on[\w:-]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "");
       const dataUri = `data:image/svg+xml;utf8,${encodeURIComponent(svgMarkup)}`;
       pushComp({
         id: node.attrs.id || uid("image"),
@@ -3075,6 +3172,9 @@ function extractApproxSlideFromDocument(
         id: node.attrs.id || uid("container"),
         type: "container",
         name: node.attrs["aria-label"] || node.attrs.name || "Dropdown",
+        controlMeta: { controlKind: "select", name: node.attrs.name, disabled: "disabled" in node.attrs,
+          options: options.map(o => o.attrs.label ?? stripTags(o.innerHtml)),
+          optionValues: options.map(o => o.attrs.value ?? stripTags(o.innerHtml)), value: selectedOpt?.attrs.value ?? selectedLabel },
         x: Math.round(box.x),
         y: Math.round(box.y),
         width: Math.round(selW),
@@ -3372,7 +3472,7 @@ function extractApproxSlideFromDocument(
     }
 
     const elChildren = node.children.filter((c): c is HtmlNode => typeof c !== "string");
-    if (isLeafTextContainer(node)) {
+    if (isLeafTextContainer(node) && !elChildren.some(c => panels.has(c) || (actions.has(c) && (c.tag !== "a" || node.innerHtml.trim() === c.outerHtml)))) {
       const marker = approxListMarker(node, ancestors, style);
       const leafBgImg = extractBackgroundImageUrl(style);
       const leafGroupId =
@@ -3484,11 +3584,11 @@ function extractApproxSlideFromDocument(
 
     const flowChildren = elChildren.filter((child) => {
       const childSt = computeNodeStyle(child, nextAncestors, style, stylesheet);
-      return childSt.position !== "absolute" && childSt.position !== "fixed" && !isHiddenNode(child, childSt, node);
+      return childSt.position !== "absolute" && childSt.position !== "fixed" && (panels.has(child) || !isHiddenNode(child, childSt, node));
     });
     const absChildren = elChildren.filter((child) => {
       const childSt = computeNodeStyle(child, nextAncestors, style, stylesheet);
-      return (childSt.position === "absolute" || childSt.position === "fixed") && !isHiddenNode(child, childSt, node);
+      return (childSt.position === "absolute" || childSt.position === "fixed") && (panels.has(child) || !isHiddenNode(child, childSt, node));
     });
 
     const isGridLayout = display.includes("grid") && flowChildren.length > 0;
@@ -3747,6 +3847,13 @@ function extractApproxSlideFromDocument(
     }
 
     remember(slideNode, 0);
+    for (const [fields, layout] of panelLayouts) {
+      const a = fields.interaction;
+      const active = a?.kind === "tab" && tabs.get(a.tabGroup)?.find(f => f.interaction?.kind === "tab" && f.interaction.active);
+      const top = (active ? panelLayouts.get(active)?.top : undefined) ?? layout.top;
+      for (const c of layout.layers) c.y += top - layout.top;
+      for (const c of triggers.get(fields) ?? []) c.flow = { top, height: layout.height };
+    }
     if (!isSlideMode && curY + 60 > SLIDE_HEIGHT) {
       slide.height = Math.round(curY + 60);
     }
@@ -3756,7 +3863,7 @@ function extractApproxSlideFromDocument(
     slide.components.push({
       id: uid("html"),
       type: "html",
-      name: "Imported HTML",
+      name: "Imported content",
       x: 0,
       y: 0,
       width: slide.width ?? SLIDE_WIDTH,

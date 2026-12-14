@@ -16,7 +16,7 @@ import { PPTX_MIME, deckToPptx } from "./src/pptx.ts";
 import { isPptx, pptxToDeck } from "./src/pptx-import.ts";
 import { applyCanvasPatch, matchesLayer, patchOpsSchema, regionSchema, type Layer, type PatchSummary } from "./src/patch.ts";
 import { deckStore } from "./src/store.ts";
-import type { CanvasMode, Deck } from "./src/types.ts";
+import { componentAction, type CanvasMode, type Deck } from "./src/types.ts";
 
 const rootDir = path.dirname(fileURLToPath(import.meta.url));
 const CANVAS_URI = "ui://html-canvas/editor.html";
@@ -361,10 +361,15 @@ function layerLine(c: Layer) {
   const detail = c.type === "arrow"
     ? `arrow(${c.x1 ?? c.x},${c.y1 ?? c.y} -> ${c.x2 ?? c.x + c.width},${c.y2 ?? c.y}, style=${c.arrowStyle ?? "curved"}${label ? `, label=${label}` : ""})`
     : label;
+  const a = componentAction(c);
   const style = [c.groupId && `groupId=${c.groupId}`, c.color && `color=${preview(c.color)}`,
     c.background && `bg=${preview(c.background)}`, c.fontSize && `font=${c.fontSize}/${c.fontWeight ?? "-"}`,
-    c.href && `href=${preview(c.href)}`, c.interaction && `action=${preview(JSON.stringify(c.interaction))}`,
-    c.anchorId && `anchor=${preview(c.anchorId)}`].filter(Boolean).join(" ");
+    a && `action=${a.kind}`, a?.kind === "link" && `href=${preview(a.href)}`,
+    a?.kind === "scroll" && `to=#${preview(a.targetAnchor)}`, a?.kind === "slide" && `page=${a.slideIndex}`,
+    a?.kind === "toggle" && (a.open ? "open" : "closed"), a?.kind === "tab" && `tab=${preview(a.tabId)}`,
+    !a && /<a\s[^>]*href=/i.test(c.html ?? "") && "action=inline-link",
+    c.controlMeta && `control=${c.controlMeta.controlKind}`, c.tabPanel && `panel=${preview(c.tabPanel.tabId)}`,
+    c.disclosure && "disclosure", c.hidden && "hidden", c.anchorId && `anchor=${preview(c.anchorId)}`].filter(Boolean).join(" ");
   return `[${c.type}] id=${c.id} name=${JSON.stringify(preview(c.name, 26))} ${pos}${style ? " " + style : ""}: ${detail}`;
 }
 
@@ -607,6 +612,7 @@ export function createServer(baseUrl = ""): McpServer {
       description: [
         "After read_canvas, apply 1–100 ordered changes atomically, preserving other edits. Supply deckId and expectedRevision.",
         "Use update_element for individual edits, bulk_update for styling or nudges (where:{} matches all), find_replace for visible text, update_table for grouped native cells, shift_region to move sections.",
+        "Set href for links (http, https, mailto, tel or #section), anchorId for destinations, interaction for copy, slide, toggle, tab or button actions, controlMeta for fields. null clears. duplicate_elements accepts set for the copies.",
         "insert_html_block takes a script-free fragment and optional <style>; use shiftBelow:true to make room. Server layout supports grids, flex and positioned cards, not browser-only effects. Use explicit sizes for precision.",
         "Indices are zero-based. Omitted slideIndex means all slides for update_element, bulk_update and find_replace; otherwise the first slide. Tables are grouped text cells: use groupId or a member id for update_table. box means container; richHtml maps to inline html.",
       ].join(" "),
