@@ -1,12 +1,189 @@
 import { sampleDeck } from "./sample.ts";
-import { pageOutline, selectionDetails } from "./canvas-outline.ts";
-import { emptyDeck, emptySlide, type Deck } from "./types.ts";
+import {
+  buildCanvasOutline,
+  selectionDetails,
+  type CanvasOutline,
+  type CanvasViewport,
+  type LayoutState,
+} from "./canvas-outline.ts";
+import { emptyDeck, emptySlide, type Deck, type Slide, type SlideComponent } from "./types.ts";
 
 export type ToolResultLike = {
   isError?: boolean;
   content?: Array<{ type: string; text?: string }>;
   structuredContent?: unknown;
 };
+
+export class HttpRevisionConflictError extends Error {
+  readonly code = "revision_conflict" as const;
+  readonly status = 409 as const;
+  readonly currentRevision: number;
+  readonly deck: Deck;
+
+  constructor(currentRevision: number, deck: Deck) {
+    super(`Revision conflict: server is at revision ${currentRevision}`);
+    this.name = "HttpRevisionConflictError";
+    this.currentRevision = currentRevision;
+    this.deck = deck;
+  }
+}
+
+export type ThreeWayMergeResult = {
+  deck: Deck;
+  preservedLocalIds: string[];
+  conflictedIds: string[];
+  hasPreservedLocalChanges: boolean;
+};
+
+function componentsEqual(a: SlideComponent | undefined, b: SlideComponent | undefined): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
+function findMatchingSlide(slides: Slide[] | undefined, target: Slide, index: number): Slide | undefined {
+  if (!slides?.length) return undefined;
+  const byId = slides.find((s) => s.id === target.id);
+  if (byId) return byId;
+  if (slides.length === 1 && index === 0) return slides[0];
+  return undefined;
+}
+
+/** Identify component IDs that differ between `baseDeck` and `currentDeck`. */
+export function diffDirtyComponentIds(baseDeck: Deck | null | undefined, currentDeck: Deck): Set<string> {
+  const dirty = new Set<string>();
+  if (!baseDeck) return dirty;
+  for (let i = 0; i < currentDeck.slides.length; i++) {
+    const currSlide = currentDeck.slides[i]!;
+    const baseSlide = findMatchingSlide(baseDeck.slides, currSlide, i);
+    if (!baseSlide) {
+      for (const comp of currSlide.components) dirty.add(comp.id);
+      continue;
+    }
+    const baseMap = new Map(baseSlide.components.map((c) => [c.id, c]));
+    const currMap = new Map(currSlide.components.map((c) => [c.id, c]));
+    for (const [id, comp] of currMap) {
+      if (!componentsEqual(comp, baseMap.get(id))) dirty.add(id);
+    }
+    for (const id of baseMap.keys()) {
+      if (!currMap.has(id)) dirty.add(id);
+    }
+  }
+  return dirty;
+}
+
+/**
+ * Component-level 3-way merge of unsaved local edits onto a newer remote deck:
+ * - If only the user changed component A and only the assistant changed component B, BOTH survive.
+ * - If both user and assistant changed the exact same component, remote wins (`conflictedIds`).
+ * - Always keeps remote's authoritative revision, updatedAt, source, and newly inserted assistant layers.
+ */
+export function mergeDecksThreeWay(params: {
+  baseDeck?: Deck | null;
+  localDeck: Deck;
+  remoteDeck: Deck;
+  dirtyComponentIds?: ReadonlySet<string>;
+}): ThreeWayMergeResult {
+  const { baseDeck, localDeck, remoteDeck, dirtyComponentIds } = params;
+  const preservedLocalIds = new Set<string>();
+  const conflictedIds = new Set<string>();
+  let hasPreservedLocalChanges = false;
+
+  const hasExplicitDirty = Boolean(dirtyComponentIds && dirtyComponentIds.size > 0);
+  const autoDirty = baseDeck ? diffDirtyComponentIds(baseDeck, localDeck) : new Set<string>();
+  const effectiveDirty = new Set<string>([...(dirtyComponentIds ?? []), ...autoDirty]);
+
+  const titleLocallyChanged = Boolean(
+    baseDeck && localDeck.title !== baseDeck.title && remoteDeck.title === baseDeck.title,
+  );
+  if (titleLocallyChanged) hasPreservedLocalChanges = true;
+
+  if (effectiveDirty.size === 0 && !titleLocallyChanged) {
+    return {
+      deck: structuredClone(remoteDeck),
+      preservedLocalIds: [],
+      conflictedIds: [],
+      hasPreservedLocalChanges: false,
+    };
+  }
+
+  const mergedSlides: Slide[] = remoteDeck.slides.map((remoteSlide, index) => {
+    const localSlide = findMatchingSlide(localDeck.slides, remoteSlide, index);
+    if (!localSlide) return structuredClone(remoteSlide);
+    const baseSlide = findMatchingSlide(baseDeck?.slides, remoteSlide, index);
+
+    const baseMap = new Map((baseSlide?.components ?? []).map((c) => [c.id, c]));
+    const localMap = new Map(localSlide.components.map((c) => [c.id, c]));
+    const remoteMap = new Map(remoteSlide.components.map((c) => [c.id, c]));
+
+    const nextComponents: SlideComponent[] = [];
+    const seen = new Set<string>();
+
+    // Walk remote order first so assistant z-order & new insertions stay intact.
+    for (const remoteComp of remoteSlide.components) {
+      const id = remoteComp.id;
+      seen.add(id);
+      const baseComp = baseMap.get(id);
+      const localComp = localMap.get(id);
+
+      const localChanged = baseSlide
+        ? !componentsEqual(localComp, baseComp) || Boolean(dirtyComponentIds?.has(id))
+        : Boolean(hasExplicitDirty && dirtyComponentIds?.has(id));
+      const remoteChanged = baseSlide ? !componentsEqual(remoteComp, baseComp) : false;
+
+      if (localChanged && !remoteChanged) {
+        if (localComp) {
+          nextComponents.push(structuredClone(localComp));
+          preservedLocalIds.add(id);
+          hasPreservedLocalChanges = true;
+        } else if (baseSlide && baseComp) {
+          // User deleted this component locally and remote did not touch it.
+          preservedLocalIds.add(id);
+          hasPreservedLocalChanges = true;
+        } else {
+          nextComponents.push(structuredClone(remoteComp));
+        }
+      } else if (localChanged && remoteChanged) {
+        // Both modified the exact same component: remote wins; pre-merge stays in Undo stack.
+        nextComponents.push(structuredClone(remoteComp));
+        conflictedIds.add(id);
+      } else {
+        nextComponents.push(structuredClone(remoteComp));
+      }
+    }
+
+    // Preserve brand-new components added locally by the user that do not exist on base or remote.
+    for (const localComp of localSlide.components) {
+      const id = localComp.id;
+      if (seen.has(id) || remoteMap.has(id)) continue;
+      const existedInBase = baseMap.has(id);
+      const isUserAddition = baseSlide ? !existedInBase : Boolean(dirtyComponentIds?.has(id));
+      if (isUserAddition) {
+        nextComponents.push(structuredClone(localComp));
+        preservedLocalIds.add(id);
+        hasPreservedLocalChanges = true;
+      }
+    }
+
+    return {
+      ...structuredClone(remoteSlide),
+      components: nextComponents,
+    };
+  });
+
+  const mergedDeck: Deck = {
+    ...structuredClone(remoteDeck),
+    title: titleLocallyChanged ? localDeck.title : remoteDeck.title,
+    slides: mergedSlides,
+  };
+
+  return {
+    deck: mergedDeck,
+    preservedLocalIds: [...preservedLocalIds],
+    conflictedIds: [...conflictedIds],
+    hasPreservedLocalChanges,
+  };
+}
 
 /**
  * Clean blank placeholder used in hosted MCP mode before the host delivers the
@@ -204,22 +381,25 @@ export type SaveHostedResult = {
  * Persist edits in hosted MCP mode:
  * 1. Prefer direct HTTP `PUT /api/decks/:id` when `serverBase` and `deck.id` are known
  *    (avoids host tool-input size caps on decks with inline images).
- * 2. If the direct HTTP `PUT` fails for any reason (e.g. network or proxy restriction)
- *    and the MCP host bridge is connected, fall back automatically to the `save_deck` MCP tool.
+ * 2. Revision conflicts (`HttpRevisionConflictError` / 409) are re-thrown directly so
+ *    the caller performs a 3-way merge + retry instead of blindly clobbering via `save_deck`.
+ * 3. If the direct HTTP `PUT` fails for a transport/network reason and the MCP host bridge
+ *    is connected, fall back automatically to the `save_deck` MCP tool.
  */
 export async function saveHostedDeck(options: {
   deck: Deck;
+  expectedRevision?: number;
   serverBase: string;
   hostConnected: boolean;
-  putDeck: (deck: Deck) => Promise<Deck>;
-  callSaveTool: (deck: Deck) => Promise<ToolResultLike>;
+  putDeck: (deck: Deck, expectedRevision?: number) => Promise<Deck>;
+  callSaveTool: (deck: Deck, expectedRevision?: number) => Promise<ToolResultLike>;
 }): Promise<SaveHostedResult> {
-  const { deck, serverBase, hostConnected, putDeck, callSaveTool } = options;
+  const { deck, expectedRevision, serverBase, hostConnected, putDeck, callSaveTool } = options;
   let httpError: unknown = null;
 
   if (serverBase && deck.id) {
     try {
-      const saved = await putDeck(deck);
+      const saved = await putDeck(deck, expectedRevision);
       return {
         deck: saved,
         deckId: saved.id,
@@ -227,6 +407,9 @@ export async function saveHostedDeck(options: {
         transport: "http",
       };
     } catch (error) {
+      if (error instanceof HttpRevisionConflictError) {
+        throw error;
+      }
       httpError = error;
       if (!hostConnected) {
         throw error;
@@ -235,7 +418,7 @@ export async function saveHostedDeck(options: {
   }
 
   try {
-    const result = await callSaveTool(deck);
+    const result = await callSaveTool(deck, expectedRevision);
     if (result.isError) {
       const text = result.content?.find((part) => part.type === "text" && typeof part.text === "string")?.text;
       throw new Error(text || "Could not save changes");
@@ -314,19 +497,140 @@ export async function resolveHostedDeckFromToolResult(options: {
   return { status: "missing", deckId, deckUrl };
 }
 
-/** Send only current-page landmarks, not an HTML export on every selection. */
-export function liveCanvasContext(deck: Deck, slideIndex: number, selection: string[]) {
-  const slide = deck.slides[slideIndex];
-  const selectedIds = selection.slice(-32);
-  const outline = pageOutline(deck, slideIndex, selectedIds);
-  const byId = new Map(slide.components.map(c => [c.id, c]));
-  const selected = selectedIds.slice(-12).flatMap(id => {
-    const layer = byId.get(id);
-    return layer ? [selectionDetails(layer)] : [];
+export type LiveCanvasContextOptions = {
+  viewport?: CanvasViewport;
+  layoutState?: LayoutState;
+  limit?: number;
+};
+
+export type LiveCanvasContext = CanvasOutline & {
+  deckId?: string;
+  title: string;
+  revision: number;
+  source: Deck["source"];
+  updatedAt: string;
+  mode: NonNullable<Deck["mode"]>;
+  pages: number;
+  page: { width: number; height: number };
+  activeSlideIndex: number;
+  slideCount: number;
+  selectedIds: string[];
+  selected: Array<ReturnType<typeof selectionDetails>>;
+  selectionCount: number;
+  hint: string;
+};
+
+/** Send balanced, viewport- and token-aware current-page landmarks, never dead pre-flatten IDs. */
+export function liveCanvasContext(
+  deck: Deck,
+  slideIndex: number,
+  selection: string[],
+  options: LiveCanvasContextOptions = {},
+): LiveCanvasContext {
+  const layoutState: LayoutState = options.layoutState ?? "ready";
+  const safeIndex = Math.max(0, Math.min(slideIndex, deck.slides.length - 1));
+  const slide = deck.slides[safeIndex]!;
+  const selectedIds = layoutState === "provisional" ? [] : selection.slice(-32);
+  const outline = buildCanvasOutline(deck, {
+    slideIndex: safeIndex,
+    selectedIds,
+    viewport: options.viewport,
+    layoutState,
+    limit: options.limit ?? 24,
   });
-  return { deckId: deck.id, title: deck.title.slice(0, 150), revision: deck.revision ?? 1, source: deck.source,
-    updatedAt: deck.updatedAt, mode: deck.mode ?? "free", ...outline, pages: deck.slides.length,
-    page: { width: outline.width, height: outline.height }, activeSlideIndex: slideIndex, slideCount: deck.slides.length,
-    selectedIds, selected, selectionCount: selection.length,
-    hint: `Call patch_canvas directly with these IDs, deckId and expectedRevision=${deck.revision ?? 1} in one batch.` };
+  const byId = new Map(slide.components.map((c) => [c.id, c]));
+  const selected =
+    layoutState === "provisional"
+      ? []
+      : selectedIds.slice(-12).flatMap((id) => {
+          const layer = byId.get(id);
+          return layer ? [selectionDetails(layer)] : [];
+        });
+  const revision = deck.revision ?? 1;
+  const hint =
+    layoutState === "provisional"
+      ? "Layout measurement is finalizing in the browser. Wait for layoutState=\"ready\" before patching element IDs."
+      : `Call patch_canvas directly with these IDs, deckId and expectedRevision=${revision} in one batch.`;
+
+  return {
+    deckId: deck.id,
+    title: deck.title.slice(0, 150),
+    revision,
+    source: deck.source,
+    updatedAt: deck.updatedAt,
+    mode: deck.mode ?? "free",
+    ...outline,
+    pages: deck.slides.length,
+    page: { width: outline.width, height: outline.height },
+    activeSlideIndex: safeIndex,
+    slideCount: deck.slides.length,
+    selectedIds,
+    selected,
+    selectionCount: layoutState === "provisional" ? 0 : selection.length,
+    hint,
+  };
+}
+
+/**
+ * Compact plain-text summary for text-only MCP hosts.
+ * Avoids duplicating the full structured JSON while preserving full parity:
+ * deckId, revision, layoutState, selection, viewport, ALL section headings,
+ * design tokens, free vertical slots, and explicit truncation counts.
+ */
+export function formatCanvasContextText(context: LiveCanvasContext): string {
+  const header = `Canvas "${context.title}" | deckId=${context.deckId ?? "unsaved"} | revision=${context.revision} | layoutState=${context.layoutState} | mode=${context.mode} | page=${context.page.width}x${context.page.height} (slide ${context.activeSlideIndex + 1}/${context.slideCount})`;
+  if (context.layoutState === "provisional") {
+    return `${header}\nStatus: provisional layout (${context.visibleCount} unmeasured layers) — do not patch IDs yet.\n${context.hint}`;
+  }
+
+  const lines: string[] = [header];
+
+  if (context.selectionCount > 0) {
+    const summary = context.selected
+      .slice(0, 4)
+      .map((s) => `${s.id}@(${s.bounds.x},${s.bounds.y} ${s.bounds.w}x${s.bounds.h})${s.text ? ` "${s.text.slice(0, 36)}"` : ""}`)
+      .join("; ");
+    lines.push(`Selection (${context.selectionCount}): [${context.selectedIds.join(", ")}]${summary ? ` — ${summary}` : ""}`);
+  } else {
+    lines.push("Selection (0): none");
+  }
+
+  if (context.viewport) {
+    lines.push(`Viewport Y: ${context.viewport.yStart}..${context.viewport.yEnd}`);
+  }
+
+  if (context.sections.length > 0) {
+    const secText = context.sections
+      .map((s) => `[${s.id}] "${s.label}" (y=${s.y}..${s.endY})`)
+      .join(" | ");
+    lines.push(`Sections (${context.sections.length}): ${secText}`);
+  }
+
+  const dt = context.designTokens;
+  const tokenParts: string[] = [];
+  if (dt.backgrounds.length) tokenParts.push(`bg=${dt.backgrounds.slice(0, 3).join(",")}`);
+  if (dt.accents.length) tokenParts.push(`accent=${dt.accents.slice(0, 3).join(",")}`);
+  if (dt.textColors.length) tokenParts.push(`text=${dt.textColors.slice(0, 3).join(",")}`);
+  if (dt.headingFont) tokenParts.push(`heading=${dt.headingFont.family} ${dt.headingFont.size}px`);
+  if (dt.bodyFont) tokenParts.push(`body=${dt.bodyFont.family} ${dt.bodyFont.size}px`);
+  if (tokenParts.length > 0) {
+    lines.push(`Design tokens: ${tokenParts.join(" | ")}`);
+  }
+
+  if (context.freeSlots.length > 0) {
+    lines.push(`Open gaps: ${context.freeSlots.map((g) => `y=${g.y} (h=${g.height})`).join(", ")}`);
+  }
+
+  const landmarkPreview = context.landmarks
+    .slice(0, 12)
+    .map((l) => `[${l.id}] ${l.role} "${l.label}" @${l.x},${l.y}`)
+    .join("; ");
+  const truncNote =
+    context.omittedCount > 0
+      ? ` (+${context.omittedCount} of ${context.visibleCount} layers omitted; use read_canvas for more)`
+      : ` (${context.visibleCount} visible layers total)`;
+  lines.push(`Landmarks (${context.landmarks.length}): ${landmarkPreview}${truncNote}`);
+  lines.push(context.hint);
+
+  return lines.join("\n");
 }
