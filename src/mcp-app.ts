@@ -792,7 +792,7 @@ async function retryRecoverDeck(deckId: string, deckUrl?: string) {
     fallbackDeckId: deckId,
     fetchDeckById,
     callReadCanvasTool: (id) =>
-      app.callServerTool({ name: "read_canvas", arguments: { deckId: id } }) as Promise<ToolResultLike>,
+      app.callServerTool({ name: "read_canvas", arguments: { deckId: id, includeDeck: true } }) as Promise<ToolResultLike>,
   });
   if (outcome.status === "loaded") {
     applyLoadedHostedDeck(outcome.deck, "Ready");
@@ -844,7 +844,7 @@ async function handleToolResult(result: ToolResultLike) {
     fallbackDeckId: pendingToolDeckId ?? lastRecoverableDeckId,
     fetchDeckById,
     callReadCanvasTool: (deckId) =>
-      app.callServerTool({ name: "read_canvas", arguments: { deckId } }) as Promise<ToolResultLike>,
+      app.callServerTool({ name: "read_canvas", arguments: { deckId, includeDeck: true } }) as Promise<ToolResultLike>,
   });
   if (outcome.status === "loaded") {
     applyLoadedHostedDeck(outcome.deck, "Ready");
