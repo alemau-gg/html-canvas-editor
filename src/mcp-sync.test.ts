@@ -100,6 +100,7 @@ test("bidirectional MCP workflow: open_slide_canvas -> user edit -> read_canvas 
         name: "update_canvas",
         arguments: {
           deckId,
+          expectedRevision: readStructured.revision,
           html: modifiedHtml,
           title: "Q4 Final Report",
         },
@@ -167,13 +168,14 @@ test("open_slide_canvas with existing deckId and new html updates in place inste
     const texts = secondStructured.deck.slides[0]!.components.map((c) => c.text).join(" ");
     assert.match(texts, /Updated Slide One/);
 
-    // Also test read_canvas with omitted deckId (defaults to latest)
+    // read_canvas never falls back to another (possibly another user's) latest canvas
     const latestRead = await client.callTool({
       name: "read_canvas",
       arguments: {},
     });
-    assert.ok(!latestRead.isError);
-    assert.equal((latestRead.structuredContent as { deckId: string }).deckId, deckId);
+    assert.equal(latestRead.isError, true);
+    assert.equal((latestRead.structuredContent as { code: string }).code, "missing_deck_id");
+    assert.doesNotMatch(JSON.stringify(latestRead), new RegExp(deckId));
   });
 });
 
@@ -249,6 +251,7 @@ test("open_slide_canvas and update_canvas auto-detect mode when omitted and resp
       name: "update_canvas",
       arguments: {
         deckId: autoSlideData.deckId,
+        expectedRevision: autoSlideData.deck.revision,
         canvasMode: "free",
       },
     });
@@ -413,7 +416,7 @@ test("deterministic PDF input rejection across open_slide_canvas, update_canvas,
   });
 });
 
-test("export_slides_pdf supports deckId, direct html without creating a deck, attached html file, and latest fallback", async () => {
+test("export_slides_pdf supports deckId, direct html without creating a deck, attached html file, and never falls back to latest", async () => {
   await withMcpClient(async (client) => {
     const opened = await client.callTool({
       name: "open_slide_canvas",
@@ -473,13 +476,13 @@ test("export_slides_pdf supports deckId, direct html without creating a deck, at
     assert.equal(link3?.name, "product-sheet.pdf");
     assert.equal(link3?.mimeType, "application/pdf");
 
-    // 4. Fallback to latest deck when omitted
+    // 4. No implicit latest-deck fallback when deckId is omitted
     const fallback = await client.callTool({
       name: "export_slides_pdf",
       arguments: {},
     });
-    assert.ok(!fallback.isError);
-    const link4 = (fallback.content as Array<{ type: string; uri?: string }>).find((c) => c.type === "resource_link");
-    assert.equal(link4?.uri, `file:///slides/${deckId}.pdf`);
+    assert.equal(fallback.isError, true);
+    assert.equal((fallback.structuredContent as { code: string }).code, "missing_deck_id");
+    assert.ok(!(fallback.content as Array<{ type: string }>).some((c) => c.type === "resource_link"));
   });
 });

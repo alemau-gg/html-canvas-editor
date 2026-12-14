@@ -22,7 +22,19 @@ test("Bolton right_of lands strictly right of Start on its row and reports hones
   assert.ok(visit.x >= 440, `x=${visit.x}`);
   assert.ok(Math.abs(visit.y - 220) <= 48, `y=${visit.y}`);
   assert.deepEqual(result.overlaps, []);
-  assert.deepEqual(result.placements, [{ id: "visit", requested: "right_of", actual: "right_of", fallback: false }]);
+  // Geometrically right_of (no fallback), but the 193px button cannot fit in the 60px gap before
+  // the card, so it lands on the card's painted panel. That must be reported, never hidden.
+  assert.equal(result.placements?.length, 1);
+  assert.deepEqual({ ...result.placements![0], reason: undefined }, { id: "visit", requested: "right_of", actual: "right_of", fallback: false, reason: undefined });
+  assert.match(result.placements![0].reason ?? "", /landed on top of the "card" panel/);
+  assert.deepEqual(result.warnings.filter(w => /Placement fallback/.test(w)), []);
+  assert.equal(result.warnings.filter(w => /^Placement surface for visit: right_of was honoured .*"card" panel/.test(w)).length, 1);
+});
+
+test("a directional place that stays on its anchor's own panel reports no surface warning", () => {
+  const deck = deckOf(box("hero", 0, 0, 1000, 320, { background: "#102252" }), text("start", 40, 200, { width: 160 }));
+  const result = run(deck, { op: "add_element", id: "visit", kind: "button", text: "Go", place: { relativeTo: "start", position: "right_of" } });
+  assert.deepEqual(result.placements?.map(p => p.reason), [undefined]);
   assert.deepEqual(result.warnings.filter(w => /Placement/.test(w)), []);
 });
 

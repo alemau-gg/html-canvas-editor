@@ -22,7 +22,7 @@ export function registerModelProtocol(server: McpServer) {
     async () => ({ contents: [{ uri, mimeType: "text/markdown", text }] }));
   }
   server.registerResource("canvas-outline", new ResourceTemplate("canvas://deck/{deckId}/outline", { list: undefined }),
-    { mimeType: "application/json", description: "Current revision, dimensions, sections, landmarks and actions. Use read_canvas for omitted items." },
+    { mimeType: "application/json", description: "Current revision, dimensions, sections, landmarks, design tokens, free slots, actions and undoable revisions. Use read_canvas for omitted items." },
     async (uri, { deckId }) => {
       const deck = deckStore.get(String(deckId));
       if (!deck) throw new Error("Unknown canvas. Check the deckId from the open editor.");
@@ -35,7 +35,8 @@ export function registerModelProtocol(server: McpServer) {
         if (remaining < 0) break;
         pages.push(page);
       }
-      const outline = { deckId: deck.id, revision: deck.revision ?? 1, mode: deck.mode ?? "free", slideCount: count,
+      const outline = { deckId: deck.id, revision: deck.revision ?? 1, mode: deck.mode ?? "free", slideCount: count, layoutState: "ready",
+        undoableRevisions: deckStore.getRevisionHistory(deck.id).map(h => h.revision).filter(r => r < (deck.revision ?? 1)).slice(-10),
         pages, truncated: pages.length < count || pages.some(p => p.landmarks.length < p.visibleCount),
         customFonts: collectDeckCustomFonts(deck).slice(0, 20).map(font => font.baseFamily.slice(0, 80)) };
       return { contents: [{ uri: uri.href, mimeType: "application/json", text: JSON.stringify(outline) }] };
@@ -49,10 +50,10 @@ export function registerModelProtocol(server: McpServer) {
   ({ topic, slide_count }) => prompt(`Create ${slide_count || "a concise set of"} 16:9 slides on ${topic}. Give each slide one takeaway. Use open_slide_canvas in slide mode with a separate section class="slide" per slide.`));
   server.registerPrompt("add_interactive_widget", { description: "Add a script-free widget to an open canvas.",
     argsSchema: { deck_id, widget_type: z.string().min(1), placement: z.string().optional() } },
-  ({ deck_id, widget_type, placement }) => prompt(`Add a ${widget_type} to canvas ${deck_id} ${placement || "near related content"}. Use script-free markup and patch_canvas with insert_html_block and place. See canvas://guide/interactive-widgets if needed. Check overlaps.`));
+  ({ deck_id, widget_type, placement }) => prompt(`Add a ${widget_type} to canvas ${deck_id} ${placement || "near related content"}. Use script-free markup and patch_canvas (deckId "${deck_id}", live expectedRevision) with insert_html_block and place, or insert_section for a full-width band. See canvas://guide/interactive-widgets if needed. Check overlaps and warnings, then snapshot_canvas to confirm.`));
   server.registerPrompt("polish_canvas_layout", { description: "Improve alignment and spacing while preserving content.",
     argsSchema: { deck_id, focus: z.string().optional() } },
-  ({ deck_id, focus }) => prompt(`Polish canvas ${deck_id}, focusing on ${focus || "spacing and alignment"}. Preserve copy and actions. Batch targeted moves, alignment or distribution with patch_canvas using the live revision. Resolve any overlaps.`));
+  ({ deck_id, focus }) => prompt(`Polish canvas ${deck_id}, focusing on ${focus || "spacing and alignment"}. Preserve copy and actions. 1) Call snapshot_canvas with deckId "${deck_id}" to look at the page and its overflows, lowContrast and outOfBounds diagnostics. 2) Batch targeted moves, alignment or distribution in one patch_canvas call with deckId and the live expectedRevision; for a larger refactor send dryRun: true with preview: true first. 3) Resolve every overlap and warning, then snapshot_canvas again to confirm. Use undo_canvas if a change made things worse.`));
 
   server.registerTool("get_canvas_guide", {
     ...toolHints("Get canvas guidance", "read"),

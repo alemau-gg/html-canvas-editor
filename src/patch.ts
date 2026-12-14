@@ -651,7 +651,38 @@ function placeLayers(deck: Deck, slide: Slide, items: SlideComponent[], origin: 
   }
   for (const c of items) move(c, x - origin.x, y - origin.y);
   if (deck.mode !== "slide" && y + height > size.height) slide.height = y + height;
+  if (place && ["right_of", "left_of", "below", "above"].includes(place.position)) {
+    surfaceCheck(slide, items, anchors, spec.ownerId ?? items[0]?.id ?? "?", place.position);
+  }
   return updated;
+}
+
+const transparentPaint = /^(transparent|none|rgba\([^)]*,\s*0(\.0+)?\)|hsla\([^)]*,\s*0(\.0+)?\))$/i;
+/**
+ * A directional place can be geometrically honoured yet land on a different
+ * painted panel than its anchor (e.g. a button "right of" Start that ends up
+ * on the neighbouring card). Overlap detection ignores backgrounds, so report
+ * it explicitly instead of silently hiding a visual collision.
+ */
+function surfaceCheck(slide: Slide, items: SlideComponent[], anchors: string[], id: string, position: string) {
+  const mine = new Set(items);
+  const refs = slide.components.filter(c => !mine.has(c) && anchors.some(key => c.id === key || c.groupId === key));
+  const shown = items.filter(c => !hiddenByInteraction(c));
+  if (!refs.length || !shown.length) return;
+  const anchorBox = bounds(refs), box = bounds(shown);
+  const area = box.width * box.height;
+  const painted = slide.components.filter(c => !mine.has(c) && !refs.includes(c) && !hiddenByInteraction(c) && c.type === "container"
+    && ((c.background && !transparentPaint.test(c.background.trim())) || c.border || c.borderWidth || c.boxShadow));
+  for (const panel of painted) {
+    const under = overlapArea(panel, box);
+    if (!under || overlapArea(panel, anchorBox) > 0) continue;
+    const how = under >= area - 1 ? "landed on top of" : "straddles the edge of";
+    const reason = `${how} the "${panel.id}" panel (${Math.round(panel.x)},${Math.round(panel.y)} ${Math.round(panel.width)}×${Math.round(panel.height)}), which its anchor is not on`;
+    const entry = [...scratch().placements].reverse().find(p => p.id === id);
+    if (entry) entry.reason = reason;
+    scratch().warnings.push(`Placement surface for ${id}: ${position} was honoured but it ${reason}. Check it with snapshot_canvas, or choose another position, a smaller size or below with autoShiftBelow.`);
+    return;
+  }
 }
 
 function remapAnchors(slide: Slide, layers: SlideComponent[]) {

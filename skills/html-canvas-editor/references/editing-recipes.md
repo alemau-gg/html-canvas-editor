@@ -16,6 +16,8 @@ For missing targets use read_canvas with deckId and query, role, nearComponentId
 {"op":"align_elements","ids":["a","b"],"alignment":"top"}
 {"op":"distribute_elements","ids":["a","b","c"],"axis":"horizontal","gap":20}
 {"op":"insert_html_block","width":560,"html":"<details><summary>Why?</summary><p>Save time.</p></details>","place":{"relativeTo":"intro","position":"below","autoShiftBelow":true}}
+{"op":"insert_section","below":"hero","html":"<section style=\"padding:32px\"><h2>Pricing</h2><p>Simple plans for every team.</p></section>"}
+{"op":"replace_section","groupId":"features","html":"<section style=\"padding:32px\"><h2>Features</h2><p>Everything in one place.</p></section>"}
 {"op":"shift_region","fromY":420,"xRange":[32,600],"dy":80}
 {"op":"duplicate_elements","ids":["a"],"dx":240,"dy":0}
 {"op":"reorder_elements","ids":["a"],"action":"bring_to_front"}
@@ -42,6 +44,11 @@ For missing targets use read_canvas with deckId and query, role, nearComponentId
 - Scope find_replace to componentIds, groupId or region {"x":0,"y":0,"width":500,"height":200}; read_canvas instead uses minX/maxX/minY/maxY. expectedMatches counts occurrences, not layers. Hidden text is excluded by default.
 - For tables use the group ID or one member ID. Include headers in row numbering; supply one value per column for a new row and vice versa. reorder_slides must include every current index exactly once.
 
+- Page bands: insert_section adds a full-width band below or above a section, group or layer id (or at y) and pushes later content down; replace_section swaps the band given by groupId, componentIds or yStart/yEnd and reflows what follows. Both use the page's fonts, colours and theme variables.
+- Try first: dryRun: true runs the whole batch and reports elements, overlaps, placements and warnings without saving (expectedRevision optional); add preview: true for a picture of the result. Resend without dryRun to apply.
+- Look: snapshot_canvas {"deckId":"…","slideIndex":0} returns a picture plus overflows, lowContrast and outOfBounds; use mode "component" with componentId, or mode "region" with region {x,y,width,height}, for close-ups.
+- Undo: undo_canvas {"deckId":"…","expectedRevision":7} restores revision 6 as new revision 8 (targetRevision picks another); the editor updates live.
+
 ## Recovery
-An error rolls back the whole batch. On revision_conflict reconcile the latest target before resending with currentRevision as expectedRevision. On TargetError choose a candidate by label and bounds; replace the mistaken ID, or narrow the selector. For a count mismatch use matches to scope componentIds; only use all:true if every occurrence is intended, removing stale count limits. For invalid input adapt the returned example.
+Always send deckId and expectedRevision; missing_deck_id, unknown_deck and missing_expected_revision errors name the field to add. If live context reports layoutState "provisional", wait for "ready" or read_canvas first: provisional IDs can change once the browser finishes measuring. An error rolls back the whole batch. On revision_conflict reconcile the latest target before resending with currentRevision as expectedRevision. On TargetError choose a candidate by label and bounds; replace the mistaken ID, or narrow the selector. For a count mismatch use matches to scope componentIds; only use all:true if every occurrence is intended, removing stale count limits. For invalid input adapt the returned example.
 After success check elements and overlaps. A warning is not a rollback: move the offending element to suggestedPosition or another clear slot using the returned revision. Never repeat a successful insertion.

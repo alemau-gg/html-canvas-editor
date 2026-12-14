@@ -1,65 +1,360 @@
-import { compileHtmlBlock } from "./block-compiler.ts";
+import { compileHtmlBlockWithBrowser, type InheritedBlockStyle } from "./block-compiler.ts";
 import { z } from "zod/v4";
 import { OP_EXAMPLES } from "./model-guides.ts";
 import { PatchOperationError, patchOpsSchema, type PatchOp, type PatchResult } from "./patch.ts";
 import { TargetError, hiddenByInteraction, layerText } from "./patch-layout.ts";
-import { landmark } from "./canvas-outline.ts";
+import { extractDesignTokens, landmark } from "./canvas-outline.ts";
 import { slideSize, type Deck, type SlideComponent } from "./types.ts";
 
-export const directPatch = "When live context gives deckId, revision and target IDs/bounds, call patch_canvas directly in one call with expectedRevision=revision. Use read_canvas only for missing/off-screen targets, full copy or stale state.";
-export const readDescription = `${directPatch} Inspect a paginated index with exact bounds and section bands, e.g. {"deckId":"…","nearComponentId":"cta","role":"heading"} or {"region":{"minY":300,"maxY":600}}. Use {"componentIds":["title"]} for full properties. includeDeck is for editor recovery only.`;
+export const directPatch = "Always pass deckId. When live context gives deckId, revision and target IDs/bounds, call patch_canvas directly in one call with expectedRevision=revision. Use read_canvas only for missing/off-screen targets, full copy or stale state. If live context says layoutState \"provisional\", wait for \"ready\" or call read_canvas before targeting IDs.";
+export const readDescription = `${directPatch} Inspect a paginated index with exact bounds and section bands, e.g. {"deckId":"…","nearComponentId":"cta","role":"heading"} or {"deckId":"…","region":{"minY":300,"maxY":600}}. Use {"componentIds":["title"]} for full properties. includeDeck is for editor recovery only.`;
 export const patchDescription = [
-  directPatch, "Apply 1–100 ordered ops atomically. Examples of ops:",
+  directPatch, "Apply 1–100 ordered ops atomically; deckId and expectedRevision are required (expectedRevision is optional only with dryRun:true). Examples of ops:",
   '{"op":"move_element","id":"cta","x":40,"y":200} (peers move together); update_element accepts x,y,w,h directly or under set.',
   '{"op":"update_element","id":"title","text":"Welcome to Robin","preserveFormatting":true}',
   '{"op":"add_element","kind":"button","text":"Visit Bolton ↗","href":"https://www.bolton.com/","matchStyleFrom":"cta","place":{"relativeTo":"cta","position":"right_of","gap":12}}',
   '{"op":"find_replace","componentIds":["title"],"find":"Bolton","replace":"Robin","expectedMatches":1}',
-  '{"op":"insert_html_block","width":520,"x":40,"y":300,"shiftBelow":true,"html":"<details><summary>FAQ</summary><p>Answer</p></details>"} (script-free, browser layout).',
-  "Indices are zero-based. Specify slideIndex outside page 0; omitted update_element, bulk_update and find_replace search all pages. Use align_elements/distribute_elements with ids; update_table with groupId as id. Check final elements and overlaps for suggested positions.",
+  '{"op":"insert_html_block","width":520,"html":"<details><summary>FAQ</summary><p>Answer</p></details>","place":{"relativeTo":"intro","position":"below","autoShiftBelow":true}} (script-free, browser layout).',
+  '{"op":"insert_section","below":"hero","html":"<section>…</section>"} / {"op":"replace_section","groupId":"pricing","html":"<section>…</section>"} for full-width page bands.',
+  "Set dryRun:true (plus preview:true for a picture) to try complex multi-op refactors without saving. Undo with undo_canvas; inspect the render with snapshot_canvas.",
+  "Indices are zero-based. Specify slideIndex outside page 0; omitted update_element, bulk_update and find_replace search all pages. Check elements, overlaps, placements and warnings in the result.",
 ].join(" ");
 
-/** Project only page sizes through earlier slide ops, never mutate the stored deck. */
-export async function prepareBlocks(deck: Deck, ops: PatchOp[]) {
+// ── Published discovery schema ───────────────────────────────────────────────
+// The strict per-operation Zod union in patch.ts is the source of truth for
+// validation, but its JSON Schema is ~73 KB (21 copies of style/frame/place
+// objects). Hosts and strict provider validators need a small, flat schema:
+// only portable keywords (type, properties, items, enum, required, minimum,
+// description) without $ref, oneOf, const or tuple items.
+const operationUnion = patchOpsSchema.element as unknown as { options: Array<{ shape: Record<string, unknown> & { op: { value: string } } }> };
+const OP_FIELDS = new Map<string, Set<string>>(operationUnion.options.map(o => [o.shape.op.value, new Set(Object.keys(o.shape))]));
+export const OP_NAMES = [...OP_FIELDS.keys()];
+const updateShape = operationUnion.options.find(o => o.shape.op.value === "update_element")!.shape as unknown as { set: { unwrap(): { shape: object } } };
+const SET_FIELDS = Object.keys(updateShape.set.unwrap().shape);
+
+const str = (description: string, extra: Record<string, unknown> = {}) => ({ type: "string", description, ...extra });
+const num = (description?: string) => ({ type: "number", ...(description ? { description } : {}) });
+const int = (description?: string) => ({ type: "integer", minimum: 0, ...(description ? { description } : {}) });
+const bool = (description?: string) => ({ type: "boolean", ...(description ? { description } : {}) });
+const list = (items: Record<string, unknown>, description?: string) => ({ type: "array", items, ...(description ? { description } : {}) });
+const obj = (description: string, properties?: Record<string, unknown>, required?: string[]) =>
+  ({ type: "object", description, ...(properties ? { properties } : {}), ...(required ? { required } : {}) });
+const ids = (description: string) => list({ type: "string" }, description);
+
+export const PATCH_OP_ITEM_SCHEMA = obj("One operation; send only the fields its op uses. Full recipes: canvas://guide/editing.", {
+  op: { type: "string", enum: OP_NAMES },
+  slideIndex: int("Zero-based page. Omitted text searches span pages"),
+  id: str("Target layer id (table group id for update_table)"),
+  ids: ids("Layer ids for align, distribute, delete, duplicate, reorder, group"),
+  groupId: str("Group id to target or assign"),
+  componentIds: ids("Limit find_replace or replace_section to these layer ids"),
+  selector: obj("Target without an id: text, exactText, kind, role, groupId, region"),
+  text: str("Plain text; \\n for line breaks"),
+  html: str("Script-free HTML fragment (insert_html_block, insert_section, replace_section)"),
+  kind: str("add_element kind", { enum: ["text", "container", "box", "image", "arrow", "table", "input", "html", "button"] }),
+  x: num(), y: num(), dx: num("Nudge right"), dy: num("Nudge down"), width: num(), height: num(),
+  set: obj("Properties to change, e.g. {\"color\":\"#163b61\",\"w\":180}; null clears"),
+  style: obj("Look shortcut: fontSize, fontWeight, color, background, borderRadius, padding, textAlign"),
+  place: obj("Place next to a layer instead of guessing coordinates", {
+    relativeTo: str("Anchor layer or group id"),
+    position: str("Side", { enum: ["right_of", "left_of", "below", "above", "inside_top", "inside_bottom", "replace"] }),
+    align: str("Cross-axis alignment", { enum: ["start", "center", "end"] }),
+    gap: num(), autoShiftBelow: bool("Push content below down to make room"), avoidOverlap: bool(), replaceTarget: bool(),
+  }, ["relativeTo", "position"]),
+  matchStyleFrom: str("Copy the look of this layer id"),
+  href: str("https:, mailto:, tel: or #anchor link"),
+  preserveFormatting: bool("Keep bold, italics and line breaks when changing text"),
+  replaceText: obj("Change one phrase: {\"find\":\"Pro\",\"replace\":\"Plus\"}"),
+  find: str("find_replace search text"), replace: str("Replacement text"),
+  expectedMatches: int("Occurrences you expect; mismatch aborts safely"), all: bool("Allow many matching layers"),
+  caseSensitive: bool(), regex: bool(), wholeWord: bool(),
+  where: obj("bulk_update filter: ids, types, query, groupId, color, background, fontFamily, region"),
+  alignment: str("align_elements edge", { enum: ["left", "center", "right", "top", "middle", "bottom"] }),
+  axis: str("distribute_elements axis", { enum: ["horizontal", "vertical"] }),
+  gap: num("Spacing between items"),
+  action: str("reorder_elements: bring_forward|send_backward|bring_to_front|send_to_back|move_to. update_table: set_cell|set_cells|add_row|remove_row|add_col|remove_col"),
+  index: int(), row: int(), col: int(), value: str("Table cell value"), values: list({ type: "string" }, "Row or column values"),
+  cells: list(obj("Cell", { row: int(), col: int(), value: str("Value") }, ["row", "col", "value"])),
+  below: str("insert_section: section, group or layer id to insert after"), above: str("insert_section: id to insert before"),
+  yStart: num("replace_section band top"), yEnd: num("replace_section band bottom"), newGroupId: str("Group id for the new section"),
+  fromY: num("shift_region start"), toY: num(), xRange: list({ type: "number" }, "[minX, maxX]"), excludeIds: ids("Layers to keep in place"),
+  region: obj("Area: {x,y,width,height} for find_replace; {minX,maxX,minY,maxY} for delete_elements"),
+  shiftBelow: bool(), autoShiftBelow: bool(), maxWidth: num(),
+  reflowMode: str("How content below makes room", { enum: ["auto", "full_width", "column"] }),
+  order: list({ type: "integer", minimum: 0 }, "reorder_slides: every current index once"),
+  name: str("Layer or page name"), background: str("Page or layer background"),
+  title: str("update_deck title"), mode: str("update_deck mode", { enum: ["free", "slide"] }),
+  interaction: obj("Advanced action, e.g. {\"kind\":\"scroll\",\"targetAnchor\":\"faq\"}"),
+  targetSlideIndex: int("duplicate_elements destination page"),
+}, ["op"]);
+
+export const PATCH_INPUT_JSON_SCHEMA = {
+  deckId: str("Required. deckId of the open canvas (live context or open_slide_canvas result)"),
+  expectedRevision: int("Required unless dryRun. Revision from live context or read_canvas"),
+  slideIndex: int("Default page for ops that omit slideIndex"),
+  dryRun: bool("Simulate and report without saving"),
+  preview: bool("Also return a picture of the result"),
+  summary: str("Short note for the user describing the change"),
+  ops: { type: "array", minItems: 1, maxItems: 100, items: PATCH_OP_ITEM_SCHEMA },
+} as const;
+
+/**
+ * Loose on the wire so the handler (not the SDK) can return actionable,
+ * self-healing errors; the published JSON Schema stays strict and compact.
+ */
+export const patchInputSchema = z.looseObject(Object.fromEntries(Object.entries(PATCH_INPUT_JSON_SCHEMA)
+  .map(([key, schema]) => [key, z.unknown().meta(schema as Record<string, unknown>)])))
+  .meta({ required: ["deckId", "ops"], additionalProperties: false });
+
+// ── Forgiving normalization + strict validation ─────────────────────────────
+export interface PatchRequest {
+  deckId?: string;
+  expectedRevision?: number;
+  slideIndex?: number;
+  dryRun: boolean;
+  preview: boolean;
+  summary?: string;
+  ops: unknown;
+}
+export type InputIssue = { field: string; message: string; hint: string; example?: unknown };
+
+const TOP_KEYS = Object.keys(PATCH_INPUT_JSON_SCHEMA);
+const TOP_ALIASES: Record<string, string> = {
+  operations: "ops", operation: "ops", patches: "ops", patch: "ops", edits: "ops", changes: "ops", actions: "ops",
+  deck_id: "deckId", deckID: "deckId", canvasId: "deckId", canvas_id: "deckId", documentId: "deckId",
+  revision: "expectedRevision", baseRevision: "expectedRevision", expected_revision: "expectedRevision", currentRevision: "expectedRevision",
+  dry_run: "dryRun", dryrun: "dryRun", validateOnly: "dryRun", simulate: "dryRun",
+  slide_index: "slideIndex", slide: "slideIndex", page: "slideIndex", pageIndex: "slideIndex",
+  previewImage: "preview", snapshot: "preview", message: "summary", description: "summary",
+};
+const OP_ALIASES: Record<string, string> = {
+  update: "update_element", edit: "update_element", update_component: "update_element", update_layer: "update_element", set: "update_element",
+  move: "move_element", add: "add_element", insert: "add_element", create_element: "add_element", add_component: "add_element",
+  delete: "delete_elements", remove: "delete_elements", delete_element: "delete_elements", remove_elements: "delete_elements",
+  find_and_replace: "find_replace", replace_text: "find_replace", insert_html: "insert_html_block", add_html: "insert_html_block",
+  insert_block: "insert_html_block", add_section: "insert_section", duplicate_element: "duplicate_elements",
+  align: "align_elements", distribute: "distribute_elements", group: "group_elements", ungroup: "ungroup_elements",
+};
+const FIELD_ALIASES: Record<string, string[]> = {
+  id: ["componentId", "component_id", "elementId", "element_id", "layerId", "layer_id", "targetId", "target"],
+  ids: ["componentIds", "elementIds", "layerIds"],
+  componentIds: ["ids", "elementIds", "layerIds"],
+  text: ["content", "newText", "new_text", "label", "value"],
+  style: ["styles", "css"],
+  set: ["properties", "props", "changes", "updates", "attributes"],
+  slideIndex: ["slide", "page", "pageIndex", "slide_index"],
+  html: ["markup", "fragment", "htmlBlock"],
+  find: ["search", "from", "pattern"],
+  replace: ["replacement", "with", "to"],
+};
+
+const fieldsOf = (op: string) => OP_FIELDS.get(op);
+const asBool = (v: unknown) => v === true || v === "true" ? true : v === false || v === "false" ? false : undefined;
+const asInt = (v: unknown) => {
+  const n = typeof v === "string" && /^\d+$/.test(v.trim()) ? Number(v) : v;
+  return typeof n === "number" && Number.isInteger(n) && n >= 0 ? n : undefined;
+};
+
+function normalizeOp(raw: unknown, index: number, notes: string[], defaultSlide?: number): unknown {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return raw;
+  const op: Record<string, unknown> = { ...(raw as Record<string, unknown>) };
+  if (op.op === undefined) {
+    for (const key of ["operation", "action", "type"]) {
+      const value = op[key];
+      if (typeof value === "string" && (OP_FIELDS.has(value) || OP_ALIASES[value])) {
+        op.op = value; delete op[key]; notes.push(`ops[${index}].${key} → op`); break;
+      }
+    }
+  }
+  if (typeof op.op === "string" && !OP_FIELDS.has(op.op) && OP_ALIASES[op.op]) {
+    notes.push(`ops[${index}].op "${op.op}" → "${OP_ALIASES[op.op]}"`);
+    op.op = OP_ALIASES[op.op];
+  }
+  const fields = typeof op.op === "string" ? fieldsOf(op.op) : undefined;
+  if (!fields) return op;
+  for (const [canonical, aliases] of Object.entries(FIELD_ALIASES)) {
+    if (!fields.has(canonical) || op[canonical] !== undefined) continue;
+    for (const alias of aliases) {
+      if (op[alias] === undefined || fields.has(alias)) continue;
+      if (alias === "value" && op.op === "update_table") continue;
+      op[canonical] = op[alias];
+      delete op[alias];
+      notes.push(`ops[${index}].${alias} → ${canonical}`);
+      break;
+    }
+  }
+  if (typeof op.slideIndex === "string") op.slideIndex = asInt(op.slideIndex) ?? op.slideIndex;
+  if (defaultSlide !== undefined && op.slideIndex === undefined && fields.has("slideIndex") && op.op !== "delete_slide") {
+    op.slideIndex = defaultSlide;
+  }
+  return op;
+}
+
+/** Map common model aliases to the canonical request; reject unknown top-level parameters. */
+export function normalizePatchInput(raw: unknown): { request: PatchRequest; notes: string[] } | { issue: InputIssue } {
+  const input = raw && typeof raw === "object" && !Array.isArray(raw) ? { ...(raw as Record<string, unknown>) } : {};
+  const notes: string[] = [];
+  for (const [alias, canonical] of Object.entries(TOP_ALIASES)) {
+    if (input[alias] === undefined || alias in PATCH_INPUT_JSON_SCHEMA) continue;
+    if (input[canonical] === undefined) { input[canonical] = input[alias]; notes.push(`${alias} → ${canonical}`); }
+    delete input[alias];
+  }
+  const unknown = Object.keys(input).filter(key => !TOP_KEYS.includes(key));
+  if (unknown.length) {
+    const suggestion = closestName(unknown[0], TOP_KEYS);
+    return { issue: { field: unknown[0], message: `Unknown patch_canvas parameter${unknown.length > 1 ? "s" : ""} ${unknown.map(k => `"${k}"`).join(", ")}.`,
+      hint: `${suggestion ? `Did you mean "${suggestion}"? ` : ""}Allowed parameters: ${TOP_KEYS.join(", ")}. Put per-operation fields inside ops[].`,
+      example: { deckId: "deck-12345", expectedRevision: 4, ops: [OP_EXAMPLES[0]] } } };
+  }
+  const issue = (field: string, message: string, hint: string, example?: unknown) => ({ issue: { field, message, hint, example } });
+  if (input.deckId !== undefined && (typeof input.deckId !== "string" || !input.deckId.trim())) {
+    return issue("deckId", "deckId must be a nonempty string.", "Pass the deckId from live canvas context or the open_slide_canvas result.");
+  }
+  const revision = input.expectedRevision === undefined ? undefined : asInt(input.expectedRevision);
+  if (input.expectedRevision !== undefined && revision === undefined) {
+    return issue("expectedRevision", "expectedRevision must be a whole number of 0 or more.", "Use the revision number from live context or read_canvas.", { expectedRevision: 4 });
+  }
+  const slideIndex = input.slideIndex === undefined ? undefined : asInt(input.slideIndex);
+  if (input.slideIndex !== undefined && slideIndex === undefined) {
+    return issue("slideIndex", "slideIndex must be a zero-based whole number.", "Use 0 for the first page.", { slideIndex: 0 });
+  }
+  const flags: Record<string, boolean> = {};
+  for (const key of ["dryRun", "preview"] as const) {
+    const value = input[key] === undefined ? false : asBool(input[key]);
+    if (value === undefined) return issue(key, `${key} must be true or false.`, `Pass ${key}: true or omit it.`);
+    flags[key] = value;
+  }
+  if (input.summary !== undefined && typeof input.summary !== "string") {
+    return issue("summary", "summary must be a short string.", "Describe the change in one sentence or omit summary.");
+  }
+  let ops = input.ops;
+  if (typeof ops === "string") {
+    try { ops = JSON.parse(ops); notes.push("ops parsed from a JSON string"); } catch {
+      return issue("ops", "ops must be an array of operation objects, not a string.", "Send ops as a JSON array.", [OP_EXAMPLES[0]]);
+    }
+  }
+  if (ops && typeof ops === "object" && !Array.isArray(ops)) { ops = [ops]; notes.push("single op wrapped in ops[]"); }
+  if (ops === undefined) return issue("ops", "ops is required.", "Send 1–100 operations in ops[].", [OP_EXAMPLES[0]]);
+  if (Array.isArray(ops)) ops = ops.map((op, i) => normalizeOp(op, i, notes, slideIndex));
+  return { request: { deckId: input.deckId as string | undefined, expectedRevision: revision, slideIndex,
+    dryRun: flags.dryRun, preview: flags.preview, summary: (input.summary as string | undefined)?.slice(0, 500), ops }, notes };
+}
+
+function closestName(query: string, names: Iterable<string>) {
+  const pairs = (s: string) => { const l = s.toLowerCase(); return new Set(Array.from(l, (_, i) => l.slice(i, i + 2))); };
+  const wanted = pairs(query);
+  let best: string | undefined, bestScore = 0.34;
+  for (const name of names) {
+    const tokens = pairs(name);
+    let common = 0;
+    for (const t of tokens) if (wanted.has(t)) common++;
+    const score = 2 * common / (wanted.size + tokens.size) + (name.toLowerCase().includes(query.toLowerCase()) ? 0.3 : 0);
+    if (score > bestScore) { best = name; bestScore = score; }
+  }
+  return best;
+}
+
+// ── HTML block compilation ───────────────────────────────────────────────────
+export interface CompilerReport { opIndex: number; op: string; compiler: "chromium" | "fallback"; elapsedMs: number; warnings?: string[] }
+type BlockOp = Extract<PatchOp, { op: "insert_html_block" | "insert_section" | "replace_section" }>;
+const BLOCK_OPS = new Set(["insert_html_block", "insert_section", "replace_section"]);
+export const needsCompilation = (ops: PatchOp[]) => ops.some(op => BLOCK_OPS.has(op.op) && !(op as BlockOp).compiledBlock);
+
+const SAFE_VAR = /^--[a-zA-Z0-9_-]{1,40}$/;
+const safeValue = (v: string | undefined) => v && v.length <= 80 && !/[<>{};\\]|url\s*\(|expression|javascript:|@import/i.test(v) ? v.trim() : undefined;
+
+/** Theme the fragment like its destination page: body font, text colour, backdrop and CSS variables. */
+export function inheritedStyleFor(deck: Deck, slideIndex: number): InheritedBlockStyle {
+  const slide = deck.slides[slideIndex] ?? deck.slides[0];
+  if (!slide) return {};
+  const tokens = extractDesignTokens(deck, slide);
+  const cssVariables: Record<string, string> = {};
+  for (const [name, value] of Object.entries(tokens.cssVars ?? {})) {
+    const safe = safeValue(value);
+    if (SAFE_VAR.test(name) && safe && !/^--canvas-font-/.test(name)) cssVariables[name] = safe;
+  }
+  const font = tokens.bodyFont?.family ?? tokens.headingFont?.family;
+  const background = /^(#[0-9a-f]{3,8}|rgba?\([^()]*\)|hsla?\([^()]*\)|[a-z]+)$/i.test(slide.background?.trim() ?? "") ? slide.background : tokens.backgrounds[0];
+  return {
+    ...(safeValue(font) ? { fontFamily: safeValue(font) } : {}),
+    ...(safeValue(tokens.textColors[0]) ? { color: safeValue(tokens.textColors[0]) } : {}),
+    ...(safeValue(background) ? { backgroundColor: safeValue(background) } : {}),
+    ...(Object.keys(cssVariables).length ? { cssVariables } : {}),
+  };
+}
+
+function sectionWidth(deck: Deck, op: Extract<PatchOp, { op: "replace_section" }>, fallback: number) {
+  const layers = deck.slides.flatMap(s => s.components).filter(c =>
+    op.componentIds ? op.componentIds.includes(c.id) : op.groupId ? c.groupId === op.groupId : false);
+  if (!layers.length) return fallback;
+  const left = Math.min(...layers.map(c => c.x)), right = Math.max(...layers.map(c => c.x + c.width));
+  return Math.max(40, Math.round(right - left));
+}
+
+/**
+ * Pre-compile every HTML block op in a real (script-free) browser layout.
+ * Page sizes are projected through earlier slide ops; the stored deck is never mutated.
+ * `elapsedMs` stays in the report, outside the strict compiledBlock payload.
+ */
+export async function prepareBlocks(deck: Deck, ops: PatchOp[], compile = compileHtmlBlockWithBrowser): Promise<CompilerReport[]> {
   let sizes = deck.slides.map(slide => slideSize(deck, slide));
+  let origin = deck.slides.map((_, i) => i);
+  const reports: CompilerReport[] = [];
   for (const [opIndex, op] of ops.entries()) {
     const i = "slideIndex" in op ? op.slideIndex ?? 0 : 0;
     switch (op.op) {
-      case "add_slide": sizes.splice(op.index ?? sizes.length, 0, {
-        width: op.width ?? deck.width, height: op.height ?? deck.height }); break;
+      case "add_slide": sizes.splice(op.index ?? sizes.length, 0, { width: op.width ?? deck.width, height: op.height ?? deck.height });
+        origin.splice(op.index ?? origin.length, 0, -1); break;
       case "update_slide":
         if (sizes[i]) sizes[i] = { width: op.width ?? sizes[i].width, height: op.height ?? sizes[i].height };
         break;
-      case "delete_slide": sizes.splice(i, 1); break;
-      case "duplicate_slide": sizes.splice(op.index ?? i + 1, 0, sizes[i]); break;
-      case "reorder_slides": sizes = op.order.map(n => sizes[n]); break;
-      case "insert_html_block": {
+      case "delete_slide": sizes.splice(i, 1); origin.splice(i, 1); break;
+      case "duplicate_slide": sizes.splice(op.index ?? i + 1, 0, sizes[i]); origin.splice(op.index ?? i + 1, 0, origin[i]); break;
+      case "reorder_slides": sizes = op.order.map(n => sizes[n]); origin = op.order.map(n => origin[n]); break;
+      case "insert_html_block": case "insert_section": case "replace_section": {
         if (op.compiledBlock) break;
-        if (!op.html?.trim() || !sizes[i]) throw new PatchOperationError(`Provide a nonempty fragment and valid slideIndex (received ${i}).`, opIndex);
+        if (!op.html?.trim() || !sizes[i]) throw new PatchOperationError(`ops[${opIndex}] ${op.op}: provide a nonempty html fragment and a valid slideIndex (received ${i}).`, opIndex);
         const { width, height } = sizes[i];
-        const maxWidth = Math.min(op.maxWidth ?? width, width);
-        if (op.width) op.width = Math.min(op.width, maxWidth);
-        op.compiledBlock = await compileHtmlBlock({ html: op.html, width: op.width, maxWidth,
-          pageWidth: Math.round(width), pageHeight: Math.round(height), fontUrls: deck.customFontUrls });
+        let target: number | undefined, maxWidth: number;
+        if (op.op === "insert_html_block") {
+          maxWidth = Math.min(op.maxWidth ?? width, width);
+          if (op.width) op.width = Math.min(op.width, maxWidth);
+          target = op.width;
+        } else {
+          maxWidth = width;
+          target = Math.min(op.width ?? (op.op === "replace_section" ? sectionWidth(deck, op, width) : width), width);
+        }
+        const { elapsedMs, ...block } = await compile({ html: op.html, width: target, maxWidth,
+          pageWidth: Math.round(width), pageHeight: Math.round(height), fontUrls: deck.customFontUrls,
+          inheritedStyle: inheritedStyleFor(deck, origin[i] >= 0 ? origin[i] : 0) });
+        const { warnings: blockWarnings, ...rest } = block;
+        op.compiledBlock = blockWarnings?.length ? { ...rest, warnings: blockWarnings } : rest;
+        reports.push({ opIndex, op: op.op, compiler: block.compiler, elapsedMs: Math.round(elapsedMs),
+          ...(block.warnings?.length ? { warnings: block.warnings.slice(0, 4) } : {}) });
         break;
       }
     }
   }
+  return reports;
 }
 
+// ── Results ──────────────────────────────────────────────────────────────────
 const bytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
 
-export function patchResult(deck: Deck, patch: PatchResult) {
-  const { results, elements, overlaps, matches, replacements = [] } = patch;
-  let truncated = false;
+export interface PatchExtras { compiler?: CompilerReport[]; notes?: string[]; summary?: string; savedRevision?: number }
+
+export function patchResult(deck: Deck, patch: PatchResult, extras: PatchExtras = {}) {
+  const { results, elements, overlaps, matches, replacements = [], warnings = [], placements = [] } = patch;
+  let truncated = patch.truncated;
   // Budget actual escaped UTF-8 bytes, including repeated before/after text.
   function take<T>(items: T[], budget: number) {
-    const list: T[] = [];
+    const out: T[] = [];
     for (const item of items) {
       budget -= bytes(item) + 1;
       if (budget < 0) { truncated = true; break; }
-      list.push(item);
+      out.push(item);
     }
-    return list;
+    return out;
   }
   const compact = results.map(r => ({ op: r.op, createdCount: r.created?.length, updatedCount: r.updated?.length,
     deletedCount: r.deleted?.length, matches: r.matches }));
@@ -72,51 +367,107 @@ export function patchResult(deck: Deck, patch: PatchResult) {
     room -= extra;
     return r;
   });
-  const structuredContent = { deckId: deck.id, revision: deck.revision, results: ops,
-    elements: take(elements, large ? 2700 : 9400), overlaps: take(overlaps, large ? 1300 : 6200),
-    matches: take(matches, 3000), replacements: take(replacements, 3000), truncated };
+  const dryRun = patch.dryRun;
+  const compiler = extras.compiler ?? [];
+  const structuredContent = {
+    deckId: deck.id, revision: deck.revision ?? 1, dryRun, noOp: patch.noOp,
+    ...(extras.summary ? { summary: extras.summary } : {}),
+    affectedCount: patch.affectedCount, totalAffectedElements: patch.totalAffectedElements,
+    editedLayerIds: take(patch.editedLayerIds, large ? 500 : 2400), deletedLayerIds: take(patch.deletedLayerIds, large ? 250 : 1200),
+    results: ops, elements: take(elements, large ? 2200 : 9000), overlaps: take(overlaps, large ? 900 : 6000),
+    placements: take(placements, large ? 400 : 2000), warnings: take(warnings, large ? 700 : 4000),
+    matches: take(matches, 3000), replacements: take(replacements, 3000),
+    ...(compiler.length ? { compiler } : {}), ...(extras.notes?.length ? { normalized: extras.notes.slice(0, 20) } : {}),
+    truncated,
+  };
   const first = structuredContent.overlaps[0];
   const suggestion = first?.suggestedPosition;
   const positions = structuredContent.elements.slice(0, 3).map(({ id, x, y, width, height }) =>
     `${id.slice(0, 64)} (${x},${y}) ${width}×${height}`).join("; ");
   const matchCount = results.reduce((n, op) => n + (op.matches ?? 0), 0);
-  const text = [`deckId: ${deck.id} · revision: ${deck.revision}. Applied ${ops.length} operations; ${matchCount} matches in ${replacements.length} edited layers.`,
+  const fallbacks = compiler.filter(c => c.compiler === "fallback");
+  const head = dryRun
+    ? `DRY RUN — nothing was saved. deckId: ${deck.id} · revision stays ${deck.revision ?? 1}. Would apply ${ops.length} operations to ${patch.affectedCount} layers.`
+    : patch.noOp
+      ? `No changes were made; revision stays ${deck.revision ?? 1}. deckId: ${deck.id}.`
+      : `deckId: ${deck.id} · revision: ${deck.revision}. Applied ${ops.length} operations to ${patch.affectedCount} layers; ${matchCount} text matches in ${replacements.length} edited layers.`;
+  const text = [head,
     positions && `Final bounds: ${positions}.`, `Overlaps: ${overlaps.length}.`,
     first && (suggestion ? `Try moving ${first.id.slice(0, 80)} to (${suggestion.x}, ${suggestion.y}).` : "Make room with shift_region."),
+    warnings.length && `Warnings (${warnings.length}): ${warnings.slice(0, 3).map(w => w.slice(0, 220)).join(" | ")}`,
+    compiler.length && `HTML layout: ${compiler.map(c => `ops[${c.opIndex}] ${c.compiler}`).join(", ")}.`,
+    fallbacks.length && `Approximate layout used (browser unavailable); check with snapshot_canvas.`,
+    extras.notes?.length && `Normalized: ${extras.notes.slice(0, 6).join("; ")}.`,
+    dryRun ? `To apply, resend without dryRun using expectedRevision=${deck.revision ?? 1}.` : `Next call: expectedRevision=${deck.revision ?? 1}.`,
     truncated && "Large lists shortened; inspect individual layers with read_canvas."].filter(Boolean).join(" ");
   return { content: [{ type: "text" as const, text }], structuredContent };
 }
 
-// Publish the full canonical schema, but perform validation inside the handler:
-// the SDK's automatic rejection returns text only and loses the attempted op.
-const { $schema, ...opsJson } = z.toJSONSchema(patchOpsSchema, { target: "draft-7", io: "input" });
-export const patchOpsInput = z.unknown().meta(opsJson);
-
-function failure(deck: Deck, code: string, message: string, retryHint: string, extra: Record<string, unknown> = {}) {
-  const structuredContent = { code, deckId: deck.id, currentRevision: deck.revision ?? 1,
+// ── Self-healing failures ────────────────────────────────────────────────────
+export function failure(deck: Pick<Deck, "id" | "revision"> | undefined, code: string, message: string, retryHint: string, extra: Record<string, unknown> = {}) {
+  const structuredContent = { code, ...(deck ? { deckId: deck.id, currentRevision: deck.revision ?? 1 } : {}),
     message: message.slice(0, 600), retryHint, ...extra };
   // Text-only hosts also need enough information to correct the request.
   return { isError: true, structuredContent, content: [{ type: "text" as const, text: JSON.stringify(structuredContent) }] };
 }
 
-export function revisionConflict(deck: Deck, expected?: number) {
+export function revisionConflict(deck: Deck, expected?: number, tool = "patch_canvas") {
   return failure(deck, "revision_conflict", `Revision conflict: current revision ${deck.revision}, expected ${expected}.`,
-    `Check changed targets with read_canvas. Reconcile edits, then retry patch_canvas with deckId=${deck.id} and expectedRevision=${deck.revision}.`);
+    `The canvas changed (possibly a user edit). Check changed targets with read_canvas, reconcile, then retry ${tool} with deckId=${deck.id} and expectedRevision=${deck.revision}.`,
+    { expectedRevision: expected });
 }
 
-function invalidOperation(deck: Deck, index: number, name: unknown, message: string) {
+export function missingRevision(deck: Deck, tool = "patch_canvas") {
+  return failure(deck, "missing_expected_revision", `${tool} changes the canvas, so expectedRevision is required.`,
+    `Pass expectedRevision from live canvas context or read_canvas (currently ${deck.revision ?? 1}) so a concurrent user edit is never overwritten.${tool === "patch_canvas" ? " Or set dryRun:true to simulate without saving." : ""}`,
+    { field: "expectedRevision", example: { deckId: deck.id, expectedRevision: deck.revision ?? 1 } });
+}
+
+export function inputFailure(deck: Deck | undefined, issue: InputIssue) {
+  return failure(deck, "invalid_input", issue.message, issue.hint, { field: issue.field, ...(issue.example ? { example: issue.example } : {}) });
+}
+
+function invalidOperation(deck: Deck, index: number, name: unknown, message: string, extra: Record<string, unknown> = {}) {
   const example = OP_EXAMPLES.find(op => op.op === name) ?? OP_EXAMPLES[0];
   return failure(deck, "invalid_operation", message, `Correct ops[${index}] using the example and real IDs. Retry the full batch.`,
-    { opIndex: index, example });
+    { opIndex: index, example, ...extra });
+}
+
+type Issue = z.core.$ZodIssue;
+function describeIssue(raw: unknown, issue: Issue) {
+  const path = issue.path.map(p => typeof p === "number" ? `[${p}]` : `.${String(p)}`).join("");
+  const field = `ops${path}`;
+  const index = typeof issue.path[0] === "number" ? issue.path[0] : 0;
+  const op = Array.isArray(raw) ? (raw[index] as Record<string, unknown> | undefined) : undefined;
+  const name = typeof op?.op === "string" ? op.op : undefined;
+  const fields = name ? OP_FIELDS.get(name) : undefined;
+  if (!Array.isArray(raw)) return { index: 0, name, field: "ops", message: "ops must be an array of 1–100 operation objects." };
+  if (issue.code === "unrecognized_keys") {
+    const valid = issue.path.length === 1 && fields ? [...fields].filter(k => k !== "op" && k !== "compiledBlock") : undefined;
+    const hints = issue.keys.map(k => {
+      const near = valid && closestName(k, valid);
+      if (near) return `"${k}" (did you mean "${near}"?)`;
+      const prop = valid?.includes("set") && closestName(k, SET_FIELDS);
+      return prop ? `"${k}" (did you mean "${prop}"? put it inside set, e.g. "set":{"${prop}":…})` : `"${k}"`;
+    });
+    return { index, name, field: `${field}.${issue.keys[0]}`, message: `${field} has unknown field${issue.keys.length > 1 ? "s" : ""} ${hints.join(", ")}${name ? ` for ${name}` : ""}.`,
+      validFields: valid?.slice(0, 40) };
+  }
+  if (issue.path.length === 2 && issue.path[1] === "op" || (issue.path.length === 1 && issue.code === "invalid_union")) {
+    const near = name ? closestName(name, OP_NAMES) : undefined;
+    return { index, name, field: `ops[${index}].op`, message: `ops[${index}].op ${name ? `"${name}" is not a known operation` : "is missing"}.${near ? ` Did you mean "${near}"?` : ""} Valid: ${OP_NAMES.join(", ")}.` };
+  }
+  if (issue.code === "invalid_value" && "values" in issue) {
+    return { index, name, field, message: `${field} must be one of ${issue.values.map(v => JSON.stringify(v)).join(", ")}.` };
+  }
+  return { index, name, field, message: `${field}: ${issue.message}` };
 }
 
 export function parseOperations(deck: Deck, raw: unknown) {
   const parsed = patchOpsSchema.safeParse(raw);
   if (parsed.success) return { ops: parsed.data };
-  const issue = parsed.error.issues[0];
-  const index = typeof issue.path[0] === "number" ? issue.path[0] : 0;
-  return { error: invalidOperation(deck, index, Array.isArray(raw) ? raw[index]?.op : undefined,
-    `ops.${issue.path.join(".")}: ${issue.message}`) };
+  const { index, name, field, message, ...rest } = describeIssue(raw, parsed.error.issues[0]);
+  return { error: invalidOperation(deck, index, name, message, { field, ...rest }) };
 }
 
 // Bounded bigram similarity handles typos in IDs as well as partial labels.
@@ -139,23 +490,26 @@ function closest(layers: SlideComponent[], query: string) {
     .sort((a, b) => b.score - a.score).slice(0, 5).map(item => item.c);
 }
 
-function candidate(c: SlideComponent) {
+function candidate(c: SlideComponent, slideIndex: number) {
   const { id, kind, label, groupId, x, y, w, h } = landmark(c);
-  return { id, kind, label, groupId, bounds: { x, y, w, h }, visible: !hiddenByInteraction(c) };
+  return { id, kind, label, groupId, slideIndex, bounds: { x, y, w, h }, visible: !hiddenByInteraction(c) };
 }
 
-export function patchFailure(deck: Deck, ops: PatchOp[], error: unknown) {
+export function patchFailure(deck: Deck, ops: PatchOp[], error: unknown, requestSlideIndex?: number) {
   const index = error instanceof TargetError || error instanceof PatchOperationError ? error.opIndex : 0;
-  const op = ops[index];
+  const op = ops[index] ?? ops[0];
   const message = error instanceof Error ? error.message.split(" Candidates: ")[0] : String(error);
-  if (!(error instanceof TargetError)) return invalidOperation(deck, index, op.op, message);
+  if (!(error instanceof TargetError)) return invalidOperation(deck, index, op?.op, message);
+  // TargetError layers come from the patched clone: key pages by id, not object identity.
+  const pageById = new Map(deck.slides.flatMap((s, i) => s.components.map(c => [c.id, i] as const)));
+  const pageOf = { get: (c: SlideComponent) => pageById.get(c.id) };
   if (error.matchCount !== undefined) {
     const matches = [];
     let room = 14_000;
     for (const layer of error.matches) {
       const text = layerText(layer);
       const offset = Math.max(0, text.toLowerCase().indexOf(error.query.toLowerCase()) - 25);
-      const match = { ...candidate(layer), snippet: text.slice(offset, offset + 96) };
+      const match = { ...candidate(layer, pageOf.get(layer) ?? 0), snippet: text.slice(offset, offset + 96) };
       room -= bytes(match) + 1;
       if (room < 0) break;
       matches.push(match);
@@ -164,17 +518,26 @@ export function patchFailure(deck: Deck, ops: PatchOp[], error: unknown) {
       "Scope componentIds to the intended matches. Correct expectedMatches or remove count limits and set all:true only if every match is intended.",
       { opIndex: index, matchCount: error.matchCount, matches, truncated: matches.length < error.matches.length });
   }
-  const slideIndex = ("slideIndex" in op ? op.slideIndex : undefined) ?? ("selector" in op ? op.selector?.slideIndex : undefined) ?? 0;
-  const layers = deck.slides[slideIndex]?.components ?? [];
-  const ids = new Set(layers.map(c => c.id));
-  const local = error.matches.filter(c => ids.has(c.id));
-  const candidates = closest(local.length ? local : layers, error.query).map(candidate);
+  // Page-aware: the op's page first, then the request default, then wherever the near-matches live.
+  const explicit = ("slideIndex" in op ? op.slideIndex : undefined) ?? ("selector" in op ? op.selector?.slideIndex : undefined) ?? requestSlideIndex;
+  const matchPages = error.matches.map(c => pageOf.get(c)).filter((n): n is number => n !== undefined);
+  const slideIndex = explicit ?? (matchPages.length ? matchPages.sort((a, b) =>
+    matchPages.filter(n => n === b).length - matchPages.filter(n => n === a).length)[0] : 0);
+  const local = deck.slides[slideIndex]?.components ?? [];
+  const localIds = new Set(error.matches.filter(c => pageOf.get(c) === slideIndex).map(c => c.id));
+  const localMatches = local.filter(c => localIds.has(c.id));
+  const picked = closest(localMatches.length ? localMatches : local, error.query);
+  if (!localMatches.length && picked.length < 5 && explicit === undefined) {
+    const others = deck.slides.flatMap((s, i) => i === slideIndex ? [] : s.components);
+    picked.push(...closest(others, error.query).slice(0, 5 - picked.length));
+  }
+  const candidates = picked.map(c => candidate(c, pageOf.get(c) ?? slideIndex));
   if (message.includes("No clear slot")) {
     return failure(deck, "placement_conflict", message,
       "Use the suggested position, reduce the size, or place below the anchor with autoShiftBelow:true.",
       { opIndex: index, slideIndex, candidates });
   }
   return failure(deck, "target_error", message,
-    "Choose the intended candidate by label and bounds. Use its exact ID for the target, matchStyleFrom or place.relativeTo. Check slideIndex if missing.",
-    { opIndex: index, slideIndex, candidates });
+    `Choose the intended candidate by label and bounds (page ${slideIndex} first). Use its exact ID for the target, matchStyleFrom or place.relativeTo, and set slideIndex to the candidate's page.`,
+    { opIndex: index, slideIndex, field: `ops[${index}]`, candidates });
 }

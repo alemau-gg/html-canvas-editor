@@ -4,6 +4,7 @@ import {
   RESOURCE_MIME_TYPE,
 } from "@modelcontextprotocol/ext-apps/server";
 import { McpServer, ResourceTemplate } from "@modelcontextprotocol/sdk/server/mcp.js";
+import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -17,9 +18,14 @@ import { isPptx, pptxToDeck } from "./src/pptx-import.ts";
 import { applyCanvasPatch, matchesLayer, regionSchema, type Layer } from "./src/patch.ts";
 import { SERVER_INSTRUCTIONS } from "./src/model-guides.ts";
 import { registerModelProtocol, toolHints } from "./src/model-protocol.ts";
-import { parseOperations, patchDescription, patchFailure, patchOpsInput, patchResult, prepareBlocks, readDescription, revisionConflict } from "./src/patch-contract.ts";
-import { hasRole, layerRole, sectionBands } from "./src/canvas-outline.ts";
-import { deckStore } from "./src/store.ts";
+import {
+  failure, inputFailure, missingRevision, needsCompilation, normalizePatchInput, parseOperations, patchDescription, patchFailure,
+  patchInputSchema, patchResult, prepareBlocks, readDescription, revisionConflict, type CompilerReport,
+} from "./src/patch-contract.ts";
+import { buildCanvasOutline, hasRole, layerRole, sectionBands } from "./src/canvas-outline.ts";
+import { fitResult } from "./src/mcp-budget.ts";
+import { deckStore, RevisionConflictError, RollbackUnavailableError } from "./src/store.ts";
+import { renderCanvasSnapshot, type CanvasSnapshotResult, type SnapshotOptions } from "./src/visual-snapshot.ts";
 import { componentAction, type CanvasMode, type Deck } from "./src/types.ts";
 
 const rootDir = path.dirname(fileURLToPath(import.meta.url));
@@ -71,6 +77,9 @@ type FileInput = z.infer<typeof fileSchema>;
 const deckIdSchema = z
   .string()
   .describe("Deck id returned by open_slide_canvas (also shown in its result as `deckId`).");
+const requiredDeckId = z.string().optional()
+  .describe("Required. deckId of the open canvas, from live canvas context or the open_slide_canvas result.");
+const revisionSchema = z.int().nonnegative().optional();
 
 function looksLikeHtml(text: string): boolean {
   return /<\s*(!doctype|html|body|section|main|article|header|footer|div|h[1-6]|p|span|svg|table)\b/i.test(text);
@@ -227,6 +236,7 @@ function parseAgentHtml(html: string): Deck {
 async function applyDeckUpdate(
   targetId: string,
   input: { file?: FileInput; html?: string; title?: string; mode?: CanvasMode; canvasMode?: CanvasMode },
+  expectedRevision?: number,
 ): Promise<Deck> {
   const requestedMode = input.mode ?? input.canvasMode;
   const existing = deckStore.get(targetId);
@@ -253,6 +263,7 @@ async function applyDeckUpdate(
         revision: existing?.revision,
       },
       "agent",
+      { expectedRevision },
     );
   }
 
@@ -269,6 +280,7 @@ async function applyDeckUpdate(
       mode: requestedMode ?? existing.mode ?? "free",
     },
     "agent",
+    { expectedRevision },
   );
 }
 
@@ -335,7 +347,7 @@ function deckResult(deck: Deck, extra?: string, baseUrl = "") {
 }
 
 const readSchema = {
-  deckId: deckIdSchema.min(1).max(64).optional().describe("Defaults to the most recently updated canvas."),
+  deckId: requiredDeckId,
   slideIndex: z.int().nonnegative().optional().describe("Zero-based page or slide, default all"),
   query: z.string().optional().describe("Case-insensitive substring of layer id, name, content, link or group"),
   componentIds: z.array(z.string()).min(1).optional().describe("Exact IDs for full layer JSON instead of previews"),
@@ -350,6 +362,7 @@ const readSchema = {
   includeDeck: z.boolean().optional().describe("Full unbounded deck JSON for editor recovery only; default false"),
 };
 const readInput = z.object(readSchema);
+const readInputSchema = readInput.meta({ required: ["deckId"] });
 const bytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
 /** Prefix that still fits when encoded as a JSON string. */
 function boundedPrefix(value: string, budget: number) {
@@ -456,6 +469,11 @@ function readResult(deck: Deck, input: z.infer<typeof readInput>) {
   const summary = `Matched ${total}, offset ${offset}, returned ${returned}${nextOffset !== undefined ? `; nextOffset: ${nextOffset}` : ""}. Layer lines start with slideIndex.`;
   lines.splice(Object.keys(metadata).length + 1, 0, summary, ...pages);
   const structuredContent: Record<string, unknown> = { ...metadata, sections, total, offset, returned, nextOffset, detailChunk, nextDetailOffset };
+  if (!componentIds) {
+    const outline = buildCanvasOutline(deck, { slideIndex: slideIndex ?? 0, limit: 4 });
+    structuredContent.outline = { slideIndex: outline.slideIndex, layoutState: outline.layoutState,
+      designTokens: outline.designTokens, freeSlots: outline.freeSlots };
+  }
   const result = { content: [{ type: "text" as const, text: lines.join("\n") }], structuredContent };
   if (componentIds && detailChunk === undefined && bytes(result) + bytes(details) < 38_000) structuredContent.components = details;
   if (input.includeHtml) {
@@ -480,6 +498,62 @@ function unknownDeck(deckId: string) {
   return errorResult(
     `No deck with id "${deckId}" (never created, or expired after 7 days). Call open_slide_canvas to start a new one.`,
   );
+}
+
+type ToolResult = { content: CallToolResult["content"]; structuredContent?: Record<string, unknown>; isError?: boolean };
+
+/** Every existing-canvas tool targets one explicit deck; never fall back to another user's latest canvas. */
+function requireDeck(deckId: unknown, tool: string): { deck: Deck } | { error: ReturnType<typeof failure> } {
+  if (typeof deckId !== "string" || !deckId.trim()) {
+    return { error: failure(undefined, "missing_deck_id", `${tool} needs deckId to know which canvas to use.`,
+      "Pass deckId from the live canvas context or the open_slide_canvas result. To start fresh, call open_slide_canvas instead.",
+      { field: "deckId" }) };
+  }
+  const deck = deckStore.get(deckId.trim());
+  if (!deck) {
+    return { error: failure(undefined, "unknown_deck", `No canvas with deckId "${deckId.slice(0, 80)}" (never created, or expired after 7 days).`,
+      "Check the deckId in the live canvas context, or call open_slide_canvas to open a new canvas.", { field: "deckId" }) };
+  }
+  return { deck };
+}
+
+const MAX_LISTED_DIAGNOSTICS = 12;
+
+/** Render a picture of `deck` and append it plus compact diagnostics; never throws. */
+async function attachSnapshot(result: ToolResult, deck: Deck, options: SnapshotOptions, purpose: "preview" | "snapshot"): Promise<boolean> {
+  let snap: CanvasSnapshotResult;
+  try {
+    snap = await renderCanvasSnapshot(deck, options);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    result.structuredContent = { ...result.structuredContent, [`${purpose}Error`]: message.slice(0, 300) };
+    if (purpose === "preview") result.content.push({ type: "text", text: `Preview picture unavailable: ${message.slice(0, 200)}` });
+    return false;
+  }
+  const { overflows, lowContrast, outOfBounds } = snap.diagnostics;
+  const diagnostics = {
+    overflows: overflows.slice(0, MAX_LISTED_DIAGNOSTICS), lowContrast: lowContrast.slice(0, MAX_LISTED_DIAGNOSTICS),
+    outOfBounds: outOfBounds.slice(0, MAX_LISTED_DIAGNOSTICS),
+    counts: { overflows: overflows.length, lowContrast: lowContrast.length, outOfBounds: outOfBounds.length },
+  };
+  const slideIndex = options.slideIndex ?? 0;
+  const slide = deck.slides[slideIndex]!;
+  const page = { width: slide.width ?? deck.width, height: slide.height ?? deck.height };
+  const info = {
+    deckId: deck.id, revision: deck.revision ?? 1, slideIndex, mode: options.mode ?? "full", dimensions: page,
+    image: { width: snap.width, height: snap.height, scale: snap.scale, clip: snap.clip, byteLength: snap.byteLength },
+    diagnostics, ...(snap.warnings.length ? { renderWarnings: snap.warnings.slice(0, 6) } : {}), elapsedMs: Math.round(snap.elapsedMs),
+  };
+  const issues = [
+    ...overflows.slice(0, 3).map(o => `overflow ${o.id} ("${o.preview.slice(0, 40)}")`),
+    ...lowContrast.slice(0, 3).map(o => `low contrast ${o.id} ${o.ratio.toFixed(2)}:1`),
+    ...outOfBounds.slice(0, 3).map(o => `out of bounds ${o.id}`),
+  ];
+  const summary = `${purpose === "preview" ? "Preview (simulated result)" : "Snapshot"} of page ${slideIndex} at revision ${info.revision}, ${page.width}×${page.height} page → ${snap.width}×${snap.height} picture. ` +
+    `Diagnostics: ${overflows.length} overflows, ${lowContrast.length} low contrast, ${outOfBounds.length} out of bounds${issues.length ? `: ${issues.join("; ")}` : ""}.`;
+  result.content.push({ type: "image", data: snap.pngBase64, mimeType: "image/png" }, { type: "text", text: summary });
+  result.structuredContent = purpose === "preview" ? { ...result.structuredContent, preview: info } : { ...result.structuredContent, ...info };
+  return true;
 }
 
 export async function readCanvasHtml(baseUrl: string): Promise<string> {
@@ -523,6 +597,7 @@ export function createServer(baseUrl = ""): McpServer {
             "Raw HTML markup you generated yourself, starting with a tag. NEVER a file path or filename: attached files go in `file`.",
           ),
         deckId: deckIdSchema.optional(),
+        expectedRevision: revisionSchema.describe("With deckId and new content: revision you last saw, so a newer user edit is never overwritten."),
         title: z.string().optional().describe("Canvas or deck title. Defaults to the file's <title> or filename."),
         mode: modeSchema.optional(),
         canvasMode: modeSchema.optional().describe('Optional alias for `mode` ("free" or "slide").'),
@@ -535,7 +610,7 @@ export function createServer(baseUrl = ""): McpServer {
         if (input.deckId) {
           const hasUpdates = Boolean(input.file || input.html?.trim() || input.title || requestedMode);
           if (hasUpdates) {
-            const updated = await applyDeckUpdate(input.deckId, { ...input, mode: requestedMode });
+            const updated = await applyDeckUpdate(input.deckId, { ...input, mode: requestedMode }, input.expectedRevision);
             return deckResult(updated, "Updated the canvas in place.", baseUrl);
           }
           const existing = deckStore.get(input.deckId);
@@ -573,6 +648,7 @@ export function createServer(baseUrl = ""): McpServer {
         const blank = deckStore.createBlank(input.title, requestedMode ?? "free");
         return deckResult(blank, "Opened a blank canvas.", baseUrl);
       } catch (error) {
+        if (error instanceof RevisionConflictError) return revisionConflict(error.deck, input.expectedRevision, "open_slide_canvas");
         return errorResult(error instanceof Error ? error.message : String(error));
       }
     },
@@ -583,12 +659,13 @@ export function createServer(baseUrl = ""): McpServer {
     {
       ...toolHints("Inspect an open canvas", "read"),
       description: readDescription,
-      inputSchema: readSchema,
+      inputSchema: readInputSchema,
     },
     async (input) => {
-      const deck = input.deckId ? deckStore.get(input.deckId) : deckStore.latest();
-      if (!deck) return input.deckId ? unknownDeck(input.deckId) : errorResult("No active canvas. Call open_slide_canvas first.");
-      return readResult(deck, input);
+      const found = requireDeck(input.deckId, "read_canvas");
+      if ("error" in found) return found.error;
+      // includeDeck is the editor's own recovery path and must stay complete.
+      return fitResult(readResult(found.deck, input), undefined, ["deck"]);
     },
   );
 
@@ -597,35 +674,47 @@ export function createServer(baseUrl = ""): McpServer {
     {
       ...toolHints("Edit an open canvas in place", "write", true),
       description: patchDescription,
-      inputSchema: {
-        deckId: deckIdSchema.min(1).max(64).optional().describe("Defaults to the latest canvas"),
-        expectedRevision: z.int().nonnegative().optional(),
-        ops: patchOpsInput,
-      },
+      inputSchema: patchInputSchema,
     },
-    async ({ deckId, expectedRevision, ops: raw }) => {
-      const current = deckId ? deckStore.get(deckId) : deckStore.latest();
-      if (!current) return deckId ? unknownDeck(deckId) : errorResult("No active canvas. Call open_slide_canvas first.");
-      const expected = expectedRevision ?? current.revision;
-      if (current.revision !== expected) return revisionConflict(current, expected);
-      const parsed = parseOperations(current, raw);
+    async (input) => {
+      const normalized = normalizePatchInput(input);
+      if ("issue" in normalized) {
+        const deckId = (input as Record<string, unknown>).deckId;
+        return inputFailure(typeof deckId === "string" ? deckStore.get(deckId) : undefined, normalized.issue);
+      }
+      const { request, notes } = normalized;
+      const found = requireDeck(request.deckId, "patch_canvas");
+      if ("error" in found) return found.error;
+      const current = found.deck;
+      const expected = request.expectedRevision;
+      if (!request.dryRun && expected === undefined) return missingRevision(current);
+      if (expected !== undefined && (current.revision ?? 1) !== expected) return revisionConflict(current, expected);
+      const parsed = parseOperations(current, request.ops);
       if (parsed.error) return parsed.error;
       const ops = parsed.ops;
+      let compiler: CompilerReport[] = [];
       try {
         let latest = current;
-        if (ops.some(op => op.op === "insert_html_block" && !op.compiledBlock)) {
-          await prepareBlocks(current, ops);
-          // Pin even implicit latest-canvas calls to the original id and revision.
+        if (needsCompilation(ops)) {
+          compiler = await prepareBlocks(current, ops);
+          // Compilation awaited a browser: re-pin the original id and revision.
           const fresh = deckStore.get(current.id!);
           if (!fresh) return unknownDeck(current.id!);
-          if (fresh.revision !== expected) return revisionConflict(fresh, expected);
+          if (expected !== undefined && (fresh.revision ?? 1) !== expected) return revisionConflict(fresh, expected);
           latest = fresh;
         }
-        // No await between the revision check and the single save/notification.
-        const patch = applyCanvasPatch(latest, ops);
-        return patchResult(deckStore.save(patch.deck, "agent"), patch);
+        // No await between the revision check and the single atomic save/notification.
+        const patch = applyCanvasPatch(latest, ops, { dryRun: request.dryRun });
+        const saved = request.dryRun || patch.noOp ? latest : deckStore.save(patch.deck, "agent", { expectedRevision: expected });
+        const result: ToolResult = patchResult(saved, patch, { compiler, notes, summary: request.summary });
+        if (request.preview) {
+          const page = request.slideIndex ?? patch.elements[0]?.slideIndex ?? 0;
+          await attachSnapshot(result, request.dryRun ? patch.deck : saved, { slideIndex: Math.min(page, patch.deck.slides.length - 1) }, "preview");
+        }
+        return fitResult(result);
       } catch (e) {
-        return patchFailure(current, ops, e);
+        if (e instanceof RevisionConflictError) return revisionConflict(e.deck, expected);
+        return patchFailure(current, ops, e, request.slideIndex);
       }
     },
   );
@@ -634,9 +723,10 @@ export function createServer(baseUrl = ""): McpServer {
     "update_canvas",
     {
       ...toolHints("Replace an open canvas", "write", true),
-      description: "Only for full-document replacement or importing another file into the same canvas. For targeted edits, use patch_canvas to preserve the user's changes.",
-      inputSchema: {
-        deckId: deckIdSchema.optional().describe("Deck id of the open canvas to update. Omit to update the most recently active canvas."),
+      description: "Only for full-document replacement or importing another file into the same canvas. Requires deckId and expectedRevision. For targeted edits, use patch_canvas to preserve the user's changes.",
+      inputSchema: z.object({
+        deckId: requiredDeckId,
+        expectedRevision: revisionSchema.describe("Required. Revision from live canvas context or read_canvas."),
         file: fileSchema.optional(),
         html: z
           .string()
@@ -647,24 +737,103 @@ export function createServer(baseUrl = ""): McpServer {
         title: z.string().optional().describe("Optional updated title for the canvas."),
         mode: modeSchema.optional(),
         canvasMode: modeSchema.optional().describe('Optional alias for `mode` ("free" or "slide").'),
-      },
+      }).meta({ required: ["deckId", "expectedRevision"] }),
     },
     async (input) => {
       try {
         const requestedMode = input.mode ?? input.canvasMode;
-        const target = input.deckId ? deckStore.get(input.deckId) : deckStore.latest();
-        if (!target?.id) {
-          return input.deckId
-            ? unknownDeck(input.deckId)
-            : errorResult("No active canvas found to update. Call open_slide_canvas first.");
-        }
+        const found = requireDeck(input.deckId, "update_canvas");
+        if ("error" in found) return found.error;
+        const target = found.deck;
+        if (input.expectedRevision === undefined) return missingRevision(target, "update_canvas");
+        if ((target.revision ?? 1) !== input.expectedRevision) return revisionConflict(target, input.expectedRevision, "update_canvas");
         const hasChanges = Boolean(input.file || input.html?.trim() || input.title || requestedMode);
         if (!hasChanges) {
           return errorResult("Provide at least one of `html`, `file`, `title`, or `mode` to update the canvas.");
         }
-        const updated = await applyDeckUpdate(target.id, { ...input, mode: requestedMode });
-        return deckResult(updated, "Updated the canvas in place (live synced to the open editor).", baseUrl);
+        const updated = await applyDeckUpdate(target.id!, { ...input, mode: requestedMode }, input.expectedRevision);
+        return fitResult(deckResult(updated, "Updated the canvas in place (live synced to the open editor).", baseUrl), undefined, ["deck"]);
       } catch (error) {
+        if (error instanceof RevisionConflictError) return revisionConflict(error.deck, input.expectedRevision, "update_canvas");
+        return errorResult(error instanceof Error ? error.message : String(error));
+      }
+    },
+  );
+
+  server.registerTool(
+    "snapshot_canvas",
+    {
+      ...toolHints("Look at the rendered canvas", "read"),
+      description: "Render a page (or one area or layer) to a PNG picture you can look at, plus automatic checks: overflows (clipped text), lowContrast (hard-to-read text) and outOfBounds (layers off the page). Use after layout changes or while polishing; it never changes the canvas.",
+      inputSchema: z.object({
+        deckId: requiredDeckId,
+        slideIndex: z.int().nonnegative().optional().describe("Zero-based page; defaults to the page of componentId, else 0"),
+        mode: z.enum(["full", "region", "component"]).optional().describe("Whole page (default), a region, or one layer"),
+        componentId: z.string().min(1).optional().describe("Layer or group id for mode component"),
+        region: z.object({ x: z.number(), y: z.number(), width: z.number().positive(), height: z.number().positive() })
+          .optional().describe("Area for mode region, in page units"),
+        maxWidth: z.int().min(64).max(2048).optional().describe("Longest picture width in pixels, default 1024"),
+      }).meta({ required: ["deckId"] }),
+    },
+    async (input) => {
+      const found = requireDeck(input.deckId, "snapshot_canvas");
+      if ("error" in found) return found.error;
+      const deck = found.deck;
+      const mode = input.mode ?? (input.componentId ? "component" : input.region ? "region" : "full");
+      let slideIndex = input.slideIndex;
+      let componentIds: string[] | undefined;
+      if (mode === "component") {
+        if (!input.componentId) return failure(deck, "invalid_input", "mode component needs componentId.", "Pass componentId from read_canvas or live context.", { field: "componentId" });
+        const pages = deck.slides.map((s, i) => ({ i, ids: s.components.filter(c => c.id === input.componentId || c.groupId === input.componentId).map(c => c.id) }));
+        const hit = pages.find(p => (slideIndex === undefined || p.i === slideIndex) && p.ids.length);
+        if (!hit) return failure(deck, "target_error", `No layer or group "${input.componentId}"${slideIndex !== undefined ? ` on page ${slideIndex}` : ""}.`, "Use an exact id from read_canvas or live context.", { field: "componentId" });
+        slideIndex = hit.i;
+        componentIds = hit.ids;
+      }
+      if (mode === "region" && !input.region) return failure(deck, "invalid_input", "mode region needs region {x,y,width,height}.", "Pass the area to capture in page units.", { field: "region" });
+      if (slideIndex !== undefined && !deck.slides[slideIndex]) return failure(deck, "invalid_input", `Unknown slideIndex ${slideIndex}; the canvas has ${deck.slides.length} pages.`, "Use a zero-based index.", { field: "slideIndex" });
+      const result: ToolResult = { content: [], structuredContent: {} };
+      const ok = await attachSnapshot(result, deck, {
+        slideIndex: slideIndex ?? 0, mode, componentIds, maxWidth: input.maxWidth,
+        region: input.region && { x: input.region.x, y: input.region.y, w: input.region.width, h: input.region.height },
+      }, "snapshot");
+      if (!ok) return failure(deck, "snapshot_unavailable", String(result.structuredContent?.snapshotError ?? "The picture could not be rendered."),
+        "Retry shortly, or rely on read_canvas bounds and the overlaps/warnings from patch_canvas.");
+      return fitResult(result);
+    },
+  );
+
+  server.registerTool(
+    "undo_canvas",
+    {
+      ...toolHints("Undo canvas changes", "write"),
+      description: "Roll the canvas back to an earlier revision (default: the previous one). The restore is saved as a new, higher revision and the open editor updates live. Requires deckId and expectedRevision.",
+      inputSchema: z.object({
+        deckId: requiredDeckId,
+        expectedRevision: revisionSchema.describe("Required. Current revision from live context or read_canvas."),
+        targetRevision: revisionSchema.describe("Revision to restore; default is expectedRevision - 1"),
+      }).meta({ required: ["deckId", "expectedRevision"] }),
+    },
+    async (input) => {
+      const found = requireDeck(input.deckId, "undo_canvas");
+      if ("error" in found) return found.error;
+      const deck = found.deck;
+      if (input.expectedRevision === undefined) return missingRevision(deck, "undo_canvas");
+      try {
+        const restored = deckStore.rollback(deck.id!, { expectedRevision: input.expectedRevision, targetRevision: input.targetRevision, source: "agent" });
+        const restoredFromRevision = input.targetRevision ?? input.expectedRevision - 1;
+        const history = deckStore.getRevisionHistory(deck.id!).slice(-10);
+        return fitResult({
+          content: [{ type: "text" as const, text: `deckId: ${restored.id} · restored revision ${restoredFromRevision} as new revision ${restored.revision}. The open editor updated live. Next call: expectedRevision=${restored.revision}. Available revisions: ${history.map(h => h.revision).join(", ")}.` }],
+          structuredContent: { deckId: restored.id, revision: restored.revision, restoredFromRevision, history, slideCount: restored.slides.length },
+        });
+      } catch (error) {
+        if (error instanceof RevisionConflictError) return revisionConflict(error.deck, input.expectedRevision, "undo_canvas");
+        if (error instanceof RollbackUnavailableError) {
+          return failure(deck, "rollback_unavailable", error.message,
+            `Pick targetRevision from availableRevisions (the last ${error.availableRevisions.length} revisions are kept).`,
+            { availableRevisions: error.availableRevisions, field: "targetRevision" });
+        }
         return errorResult(error instanceof Error ? error.message : String(error));
       }
     },
@@ -811,7 +980,7 @@ export function createServer(baseUrl = ""): McpServer {
         "Preserves declared page sizes (e.g. A4 portrait/landscape or 16:9 slides), backgrounds, and embedded fonts. Read the returned resource link to attach the .pdf file.",
       ].join(" "),
       inputSchema: {
-        deckId: deckIdSchema.optional().describe("Deck id to export as PDF. Omit when exporting direct `html`/`file`, or to export the most recently active canvas."),
+        deckId: deckIdSchema.optional().describe("Deck id to export as PDF. Omit only when exporting direct `html`/`file`."),
         file: fileSchema.optional(),
         html: z
           .string()
@@ -874,12 +1043,9 @@ export function createServer(baseUrl = ""): McpServer {
           };
         }
 
-        const deck = input.deckId ? deckStore.get(input.deckId) : deckStore.latest();
-        if (!deck) {
-          return input.deckId
-            ? unknownDeck(input.deckId)
-            : errorResult("No active canvas found. Pass `deckId`, `html`, or `file`, or call open_slide_canvas first.");
-        }
+        const found = requireDeck(input.deckId, "export_slides_pdf");
+        if ("error" in found) return found.error;
+        const deck = found.deck;
         const resolvedTitle = input.title?.trim() || deck.title;
         const id = deckStore.snapshot({ ...deck, title: resolvedTitle });
         return {

@@ -26,7 +26,7 @@ async function connect(t: TestContext) {
   return { client, call };
 }
 
-const toolNames = ["open_slide_canvas", "read_canvas", "patch_canvas", "update_canvas", "export_slides_html",
+const toolNames = ["open_slide_canvas", "read_canvas", "patch_canvas", "update_canvas", "snapshot_canvas", "undo_canvas", "export_slides_html",
   "export_slides_pptx", "export_slides_pdf", "save_deck", "get_canvas_guide"];
 
 test("initialize instructions resolve to registered tools and resources without repeating tool copy", async t => {
@@ -63,7 +63,7 @@ test("tools have stable order, official hints, canonical ops schema and app-only
     assert.equal(tool.annotations?.title, tool.title);
     for (const key of ["readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"] as const)
       assert.equal(typeof tool.annotations?.[key], "boolean");
-    if (["read_canvas", "get_canvas_guide"].includes(tool.name)) {
+    if (["read_canvas", "snapshot_canvas", "get_canvas_guide"].includes(tool.name)) {
       assert.ok(tool.annotations?.readOnlyHint && tool.annotations.idempotentHint && !tool.annotations.destructiveHint);
     }
   }
@@ -74,8 +74,9 @@ test("tools have stable order, official hints, canonical ops schema and app-only
   assert.equal((await call("save_deck", { deck })).structuredContent?.revision, 2);
   const schema = tools.find(t => t.name === "patch_canvas")!.inputSchema;
   assert.ok(schema.required?.includes("ops"));
-  const ops = schema.properties!.ops as { items: { anyOf: { properties: { op: { const: string } } }[] } };
-  assert.deepEqual(new Set(ops.items.anyOf.map(item => item.properties.op.const)), new Set([...OP_EXAMPLES.map(op => op.op), "insert_section", "replace_section"])); // section ops get OP_EXAMPLES entries in the contract wiring pass
+  assert.deepEqual(schema.required, ["deckId", "ops"]);
+  const ops = schema.properties!.ops as { items: { properties: { op: { enum: string[] } } } };
+  assert.deepEqual(new Set(ops.items.properties.op.enum), new Set(OP_EXAMPLES.map(op => op.op)));
   patchOpsSchema.parse(OP_EXAMPLES);
 });
 
@@ -112,7 +113,7 @@ test("assistant resources, fallback tool and live outline expose current measure
   assert.ok(page.sections.length && page.interactive.some((c: { id: string }) => c.id === "start"));
   assert.equal(context.selected[0].bounds.x, 280);
   assert.equal(context.selected[0].action?.kind, "button");
-  await call("patch_canvas", { deckId: deck.id, ops: [{ op: "move_element", id: "start", dx: 1 }] });
+  await call("patch_canvas", { deckId: deck.id, expectedRevision: 1, ops: [{ op: "move_element", id: "start", dx: 1 }] });
   const changed = await read();
   assert.equal(changed.revision, 2);
   assert.equal(changed.pages[0].landmarks.find((c: { id: string }) => c.id === "start").x, 281);
@@ -199,7 +200,7 @@ test("cookbook fragments compile in patch_canvas including data-tab-target panel
   const { call } = await connect(t);
   const deck = deckStore.create(boltonGuide(), "user");
   const html = Object.values(WIDGETS).join("\n");
-  const response = await call("patch_canvas", { deckId: deck.id,
+  const response = await call("patch_canvas", { deckId: deck.id, expectedRevision: 1,
     ops: [{ op: "insert_html_block", html, width: 680, x: 20, y: 380 }] });
   assert.ok(!response.isError, JSON.stringify(response.content));
   for (const page of [deckStore.get(deck.id!)!.slides[0], htmlToDeck(WIDGETS.Tabs).slides[0]]) {

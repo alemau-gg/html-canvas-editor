@@ -212,7 +212,7 @@ test("MCP read_canvas stays compact and paginates 250 layers without losing reco
   const input = fixture(250);
   for (const c of layers(input)) c.text += " live report ".repeat(100);
   const { id: deckId } = deckStore.create(input, "user");
-  const response = await call("read_canvas");
+  const response = await call("read_canvas", { deckId });
   assert.ok(!response.isError);
   assert.equal(response.structuredContent?.deckId, deckId);
   assert.equal(response.structuredContent?.total, 250);
@@ -274,12 +274,12 @@ test("MCP patch_canvas checks expectedRevision, rejects invalid batches and emit
     { op: "bulk_update", where: { typo: "bad" }, set: { color: "red" } },
     { op: "update_element", id: "t1", set: { opacity: 2 } },
   ]) {
-    const failed = await call("patch_canvas", { deckId, ops: [...ops, bad] });
+    const failed = await call("patch_canvas", { deckId, expectedRevision: 1, ops: [...ops, bad] });
     assert.equal(failed.isError, true);
     assert.strictEqual(deckStore.get(deckId), initial);
   }
   assert.equal(events.length, 0);
-  const success = await call("patch_canvas", { expectedRevision: 1, ops: [...ops, { op: "find_replace", find: "new", replace: "final" }] });
+  const success = await call("patch_canvas", { deckId, expectedRevision: 1, ops: [...ops, { op: "find_replace", find: "new", replace: "final" }] });
   assert.ok(!success.isError, JSON.stringify(success.content));
   assert.equal(success.structuredContent?.deckId, deckId);
   assert.equal(success.structuredContent?.revision, 2);
@@ -293,7 +293,7 @@ test("MCP patch_canvas caps a 100-operation response with 25,000 affected layer 
   const call = await connect(t);
   const { id: deckId } = deckStore.create(fixture(250), "user");
   const ops = Array.from({ length: 100 }, () => ({ op: "bulk_update", where: {}, delta: { dy: 1 } }));
-  const response = await call("patch_canvas", { deckId, ops });
+  const response = await call("patch_canvas", { deckId, expectedRevision: 1, ops });
   assert.ok(!response.isError, JSON.stringify(response.content));
   assert.ok(bytes(response) < 10_000);
   assert.equal((response.structuredContent?.results as PatchOp[]).length, 100);
@@ -361,7 +361,7 @@ test("MCP reads the Button preset and edits its label, fill and action in place"
   const read = await call("read_canvas", { deckId });
   assert.match(JSON.stringify(read.content), /action=button/);
   const set = { text: "Details", background: "#153153", href: "https://example.org/details" };
-  const result = await call("patch_canvas", { deckId, ops: [{ op: "update_element", id: button.id, set }] });
+  const result = await call("patch_canvas", { deckId, expectedRevision: 1, ops: [{ op: "update_element", id: button.id, set }] });
   assert.ok(!result.isError);
   const detail = await call("read_canvas", { deckId, componentIds: [button.id] });
   const [updated] = detail.structuredContent?.components as Layer[];
@@ -381,7 +381,7 @@ test("patch_canvas edits painted buttons together, validates both link represent
   const deckId = initial.id!;
   for (const href of ["javascript:bad()", "data:text/html,bad", "vbscript:bad", "file:///test"]) {
     for (const set of [{ href }, { interaction: { kind: "link", href } }]) {
-      const bad = await call("patch_canvas", { deckId, ops: [
+      const bad = await call("patch_canvas", { deckId, expectedRevision: 1, ops: [
         { op: "update_element", id: "t0", set: { text: "Should roll back" } },
         { op: "bulk_update", where: {}, set },
       ] });
@@ -390,7 +390,7 @@ test("patch_canvas edits painted buttons together, validates both link represent
     }
   }
   for (const href of ["http://example.org", "https://example.org", "mailto:a@example.org", "tel:+123", "#section"]) {
-    const result = await call("patch_canvas", { deckId, ops: [{ op: "update_element", id: "t1", set: { text: "Go", href } }] });
+    const result = await call("patch_canvas", { deckId, expectedRevision: deckStore.get(deckId)!.revision, ops: [{ op: "update_element", id: "t1", set: { text: "Go", href } }] });
     assert.ok(!result.isError);
     const [frame, label] = layers(deckStore.get(deckId)!);
     assert.equal(frame.text, "Revenue 0");

@@ -1,12 +1,12 @@
 import { FONT_OPTIONS } from "./fonts.ts";
 import type { PatchOp } from "./patch.ts";
 
-export const SERVER_INSTRUCTIONS = `Start a new canvas with open_slide_canvas: mode: "free" for pages, reports, guides and dashboards; mode: "slide" only for 16:9 decks. Never resend full HTML via open_slide_canvas or update_canvas for incremental edits.
-With live deckId, revision and target IDs/bounds, batch edits into one patch_canvas call using expectedRevision=revision. Reserve read_canvas for unlisted/off-screen items, exact copy or style tokens.
-Prefer place (right_of, left_of, below, above, inside_top, inside_bottom) over guessed coordinates; matchStyleFrom a local peer. Use move_element to keep composite buttons together. Keep <br>/<strong> with update_element and preserveFormatting: true. Scope find_replace by componentIds, groupId, region or expectedMatches.
-Use insert_html_block with place for cards, grids, SVGs, tables or widgets: <a href>, #anchor, <details>/<summary>, data-tab-group/data-tab-target, <input>/<select>. Never emit <script> or inline JS handlers.
-Check elements and overlaps after every patch_canvas; resolve collisions before finishing.
-On demand: canvas://guide/editing, canvas://guide/html-authoring or live canvas://deck/{deckId}/outline. Without resources, use get_canvas_guide for recipes.`;
+export const SERVER_INSTRUCTIONS = `Start a new canvas with open_slide_canvas: mode "free" for pages, reports and dashboards; mode "slide" only for 16:9 decks. Never resend full HTML for incremental edits.
+Always pass an explicit deckId, and expectedRevision=revision on every change; there is no latest-canvas fallback. A provisional layoutState means the page is still being measured, so hold off on IDs until it turns ready.
+Batch related edits into one patch_canvas call. Prefer place (right_of, left_of, below, above, inside_top, inside_bottom) over guessed coordinates; matchStyleFrom a local peer. Keep <br>/<strong> with preserveFormatting: true. Scope find_replace by componentIds, groupId, region or expectedMatches.
+Use insert_html_block with place for cards, SVGs, tables or widgets (<a href>, #anchor, <details>, data-tab-group, <input>) and insert_section or replace_section for full-width bands. Never emit <script> or inline JS handlers.
+Rehearse big restructures with dryRun: true; preview: true also returns an image. Check elements, overlaps, placements and warnings; resolve collisions. Look at renders with snapshot_canvas; roll back with undo_canvas.
+On demand: canvas://guide/editing, canvas://guide/html-authoring or live canvas://deck/{deckId}/outline. Without resources, use get_canvas_guide.`;
 
 // The same examples power the playbook and per-operation validation feedback.
 export const OP_EXAMPLES = [
@@ -20,6 +20,8 @@ export const OP_EXAMPLES = [
   { op: "distribute_elements", ids: ["a", "b", "c"], axis: "horizontal", gap: 20 },
   { op: "insert_html_block", width: 560, html: "<details><summary>Why?</summary><p>Save time.</p></details>",
     place: { relativeTo: "intro", position: "below", autoShiftBelow: true } },
+  { op: "insert_section", below: "hero", html: "<section style=\"padding:32px\"><h2>Pricing</h2><p>Simple plans for every team.</p></section>" },
+  { op: "replace_section", groupId: "features", html: "<section style=\"padding:32px\"><h2>Features</h2><p>Everything in one place.</p></section>" },
   { op: "shift_region", fromY: 420, xRange: [32, 600], dy: 80 },
   { op: "duplicate_elements", ids: ["a"], dx: 240, dy: 0 },
   { op: "reorder_elements", ids: ["a"], action: "bring_to_front" },
@@ -56,8 +58,13 @@ ${fence("jsonl", OP_EXAMPLES.map(op => JSON.stringify(op)).join("\n"))}
 - Scope find_replace to componentIds, groupId or region {"x":0,"y":0,"width":500,"height":200}; read_canvas instead uses minX/maxX/minY/maxY. expectedMatches counts occurrences, not layers. Hidden text is excluded by default.
 - For tables use the group ID or one member ID. Include headers in row numbering; supply one value per column for a new row and vice versa. reorder_slides must include every current index exactly once.
 
+- Page bands: insert_section adds a full-width band below or above a section, group or layer id (or at y) and pushes later content down; replace_section swaps the band given by groupId, componentIds or yStart/yEnd and reflows what follows. Both use the page's fonts, colours and theme variables.
+- Try first: dryRun: true runs the whole batch and reports elements, overlaps, placements and warnings without saving (expectedRevision optional); add preview: true for a picture of the result. Resend without dryRun to apply.
+- Look: snapshot_canvas {"deckId":"…","slideIndex":0} returns a picture plus overflows, lowContrast and outOfBounds; use mode "component" with componentId, or mode "region" with region {x,y,width,height}, for close-ups.
+- Undo: undo_canvas {"deckId":"…","expectedRevision":7} restores revision 6 as new revision 8 (targetRevision picks another); the editor updates live.
+
 ## Recovery
-An error rolls back the whole batch. On revision_conflict reconcile the latest target before resending with currentRevision as expectedRevision. On TargetError choose a candidate by label and bounds; replace the mistaken ID, or narrow the selector. For a count mismatch use matches to scope componentIds; only use all:true if every occurrence is intended, removing stale count limits. For invalid input adapt the returned example.
+Always send deckId and expectedRevision; missing_deck_id, unknown_deck and missing_expected_revision errors name the field to add. If live context reports layoutState "provisional", wait for "ready" or read_canvas first: provisional IDs can change once the browser finishes measuring. An error rolls back the whole batch. On revision_conflict reconcile the latest target before resending with currentRevision as expectedRevision. On TargetError choose a candidate by label and bounds; replace the mistaken ID, or narrow the selector. For a count mismatch use matches to scope componentIds; only use all:true if every occurrence is intended, removing stale count limits. For invalid input adapt the returned example.
 After success check elements and overlaps. A warning is not a rollback: move the offending element to suggestedPosition or another clear slot using the returned revision. Never repeat a successful insertion.`;
 
 export const WIDGETS = {
