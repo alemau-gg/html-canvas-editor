@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
 import { deckToHtml, fileSlug } from "./src/html.ts";
 import { PDF_MIME, closePdfBrowser, deckToPdf, htmlToPdf } from "./src/pdf.ts";
 import { PPTX_MIME, deckToPptx } from "./src/pptx.ts";
-import { RevisionConflictError, deckStore, isValidDeckId } from "./src/store.ts";
+import { RevisionConflictError, RevisionRequiredError, deckStore, isValidDeckId } from "./src/store.ts";
 import { createServer, readCanvasHtml } from "./server.ts";
 
 const rootDir = path.dirname(fileURLToPath(import.meta.url));
@@ -97,7 +97,7 @@ export function createApp() {
     cors({
       origin: "*",
       methods: ["GET", "POST", "PUT", "OPTIONS"],
-      allowedHeaders: ["Content-Type", "Authorization", "Accept", "If-Match"],
+      allowedHeaders: ["Content-Type", "Authorization", "Accept", "If-Match", "X-Client-Id"],
     }),
   );
   // Decks carry their images and fonts inline.
@@ -171,8 +171,9 @@ export function createApp() {
       });
     }
 
-    const unsubscribe = deckStore.subscribe(id, (deck) => {
+    const unsubscribe = deckStore.subscribe(id, (deck, change) => {
       writeEvent({
+        clientId: change.clientId,
         deckId: deck.id,
         revision: deck.revision ?? 1,
         updatedAt: deck.updatedAt,
@@ -216,7 +217,7 @@ export function createApp() {
   app.options("/api/decks/:id", (_req, res) => {
     res.setHeader("Access-Control-Allow-Origin", "*");
     res.setHeader("Access-Control-Allow-Methods", "GET, PUT, OPTIONS");
-    res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, Accept, If-Match");
+    res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, Accept, If-Match, X-Client-Id");
     res.status(204).end();
   });
 
@@ -268,8 +269,23 @@ export function createApp() {
       const expectedRevision = parseExpectedRevision(req);
       const body = req.body && typeof req.body === "object" ? { ...req.body } : {};
       delete (body as { expectedRevision?: unknown }).expectedRevision;
-      res.json(deckStore.save(id, { ...body, id }, { source: "user", expectedRevision }));
+      const headerClient = req.headers["x-client-id"];
+      const bodyClient = (body as { clientId?: unknown }).clientId;
+      delete (body as { clientId?: unknown }).clientId;
+      const rawClient = typeof headerClient === "string" ? headerClient : bodyClient;
+      const clientId = typeof rawClient === "string" && /^[\w-]{6,64}$/.test(rawClient) ? rawClient : undefined;
+      res.json(
+        deckStore.save(id, { ...body, id }, { source: "user", expectedRevision, clientId, requireRevision: true }),
+      );
     } catch (error) {
+      if (error instanceof RevisionRequiredError) {
+        res.status(400).json({
+          error: "revision_required",
+          message: "Reload the latest version before saving.",
+          currentRevision: error.currentRevision,
+        });
+        return;
+      }
       if (error instanceof RevisionConflictError) {
         res.status(409).json({
           error: "revision_conflict",

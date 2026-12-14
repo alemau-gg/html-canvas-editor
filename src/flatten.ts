@@ -18,6 +18,7 @@ import {
   SLIDE_WIDTH,
   safeHref, type InteractiveFields,
   clampComponent,
+  deckHasUnmeasuredLayout,
   emptyDeck,
   emptySlide,
   syncArrowBounds,
@@ -4382,9 +4383,5 @@ export async function flattenHtmlDocument(html: string): Promise<Deck> {
 }
 
 export function needsFlatten(deck: Deck): boolean {
-  return Boolean(deck.rawHtml) ||
-    deck.slides.some(
-      (slide) =>
-        slide.components.length === 1 && slide.components[0]?.type === "html",
-    );
+  return deckHasUnmeasuredLayout(deck);
 }

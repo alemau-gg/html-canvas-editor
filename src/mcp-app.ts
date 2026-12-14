@@ -6,11 +6,13 @@ import { getCustomFontUrls } from "./fonts.ts";
 import {
   HttpRevisionConflictError,
   createInitialEditorDeck,
+  deckFromToolResult,
   deckIdFromToolResult,
   deckUrlFromToolResult,
   diffDirtyComponentIds,
   formatCanvasContextText,
   liveCanvasContext,
+  mergeStatusMessage,
   resolveHostedDeckFromToolResult,
   saveHostedDeck,
   type ToolResultLike,
@@ -30,6 +32,15 @@ declare global {
 const standalone = window.self === window.top || location.search.includes("standalone=1");
 // Absolute URL of our server. Injected by server.ts for the hosted case; in
 // standalone mode it is simply where we were loaded from.
+/** Unique per editor session so it can recognise its own saves coming back over the live feed. */
+const clientId: string = (() => {
+  try {
+    return crypto.randomUUID();
+  } catch {
+    return Array.from({ length: 4 }, () => Math.random().toString(16).slice(2, 10)).join("");
+  }
+})();
+
 const serverBase = (window.__CANVAS_BASE__ || (standalone ? location.origin : "")).replace(/\/$/, "");
 // autoResize measures the document at max-content, which for a 100%-height
 // grid is meaningless; the app reports its own size per display mode below.
@@ -299,9 +310,10 @@ function applyRemoteDeck(incoming: Deck) {
     dirtyComponentIds: hasLocalUnsaved ? dirtyComponentIds : undefined,
     status: label,
   });
+  if (merged.conflicts.length) setStatus(mergeStatusMessage(merged, label));
 
   recordDeckVersion(incoming);
-  layoutState = needsFlatten(editor.deck) ? "provisional" : "ready";
+  layoutState = needsFlatten(editor.deck) || incoming.layoutState === "provisional" ? "provisional" : "ready";
 
   if (merged.hasPreservedLocalChanges) {
     dirtyComponentIds = new Set(merged.preservedLocalIds);
@@ -338,6 +350,27 @@ async function fetchDeckById(deckId: string, deckUrl?: string): Promise<Deck | n
   return null;
 }
 
+/** Full deck for recovery: direct download first, then the app-only `load_deck` tool, then `read_canvas`. */
+async function loadFullDeck(deckId: string): Promise<Deck | null> {
+  const direct = await fetchDeckById(deckId);
+  if (direct) return direct;
+  if (!hostConnected) return null;
+  return deckFromToolResult(await callReadCanvasTool(deckId));
+}
+
+async function callReadCanvasTool(deckId: string): Promise<ToolResultLike> {
+  try {
+    const loaded = (await app.callServerTool({ name: "load_deck", arguments: { deckId } })) as ToolResultLike;
+    if (!loaded.isError && deckFromToolResult(loaded)) return loaded;
+  } catch {
+    // older server without load_deck: fall back below
+  }
+  return (await app.callServerTool({
+    name: "read_canvas",
+    arguments: { deckId, includeDeck: true },
+  })) as ToolResultLike;
+}
+
 async function fetchAndApplyIfNewer(deckId: string) {
   if (!serverBase || !deckId) return;
   try {
@@ -348,20 +381,26 @@ async function fetchAndApplyIfNewer(deckId: string) {
       remoteRev > lastSyncedRevision ||
       (remoteRev === lastSyncedRevision && remote.updatedAt > lastSyncedUpdatedAt && remote.source === "agent");
     if (!isNewer) return;
-    if (inflight) {
-      if (remote.source === "agent") {
-        pendingRemoteDeck = remote;
-      }
-      return;
-    }
-    if (autosave !== undefined && remote.source !== "agent") {
-      recordDeckVersion(remote, { syncSnapshot: false });
-      return;
-    }
-    applyRemoteDeck(remote);
+    handleRemoteDeck(remote);
   } catch {
     // transient network error
   }
+}
+
+/**
+ * Every newer version from another writer (assistant or another editor window) is merged
+ * with unsaved local edits, never fast-forwarded past them: our revision only advances together
+ * with the content it describes.
+ */
+function handleRemoteDeck(remote: Deck, fromClientId?: string) {
+  if (fromClientId && fromClientId === clientId) return; // our own save echoing back
+  if (inflight) {
+    if (!pendingRemoteDeck || (remote.revision ?? 1) >= (pendingRemoteDeck.revision ?? 1)) {
+      pendingRemoteDeck = remote;
+    }
+    return;
+  }
+  applyRemoteDeck(remote);
 }
 
 function watchDeck(deck: Deck) {
@@ -408,6 +447,7 @@ function watchDeck(deck: Deck) {
       es.onmessage = (event) => {
         try {
           const payload = JSON.parse(event.data) as {
+            clientId?: string;
             deckId?: string;
             revision?: number;
             updatedAt?: string;
@@ -424,15 +464,7 @@ function watchDeck(deck: Deck) {
           if (!isNewer) return;
 
           if (payload.deck) {
-            if ((inflight || autosave !== undefined) && payload.source !== "agent") {
-              recordDeckVersion(payload.deck, { syncSnapshot: false });
-              return;
-            }
-            if (inflight) {
-              pendingRemoteDeck = payload.deck;
-              return;
-            }
-            applyRemoteDeck(payload.deck);
+            handleRemoteDeck(payload.deck, payload.clientId);
           } else {
             void fetchAndApplyIfNewer(deckId);
           }
@@ -491,7 +523,15 @@ async function loadStandalone() {
 /** What we send over the wire: the raw import is only needed until flattened. */
 function deckForSave(sourceDeck?: Deck): Deck {
   const { rawHtml: _rawHtml, ...deck } = sourceDeck ?? editor.getDeck();
-  return deck as Deck;
+  // Say honestly whether the layers on screen are measured yet; the server decides
+  // what the assistant is told about this canvas from it.
+  const unmeasured = sourceDeck ? needsFlatten(sourceDeck) : editor.isFlattening;
+  return { ...deck, layoutState: unmeasured ? "provisional" : "ready" } as Deck;
+}
+
+/** After a successful save, only edits made while the request was running stay marked as unsaved. */
+function markSaved(sent: Deck) {
+  dirtyComponentIds = diffDirtyComponentIds(sent, editor.deck);
 }
 
 /**
@@ -516,7 +556,7 @@ function putDeck(deck: Deck, expectedRevision?: number): Promise<Deck> {
   const effectiveExpected = expectedRevision ?? (lastSyncedRevision > 0 ? lastSyncedRevision : undefined);
   inflight = (async () => {
     try {
-      const headers: Record<string, string> = { "content-type": "application/json" };
+      const headers: Record<string, string> = { "content-type": "application/json", "x-client-id": clientId };
       if (effectiveExpected !== undefined) {
         headers["if-match"] = `"${effectiveExpected}"`;
       }
@@ -538,7 +578,12 @@ function putDeck(deck: Deck, expectedRevision?: number): Promise<Deck> {
         throw new Error("Could not save changes — please try again");
       }
       if (!response.ok) {
-        const body = (await response.json().catch(() => null)) as { error?: string } | null;
+        const body = (await response.json().catch(() => null)) as { error?: string; currentRevision?: number } | null;
+        if (body?.error === "revision_required" && typeof body.currentRevision === "number") {
+          // We never learned this page's version: fetch the latest and merge instead of overwriting.
+          const latest = await fetchDeckById(deck.id!);
+          if (latest) throw new HttpRevisionConflictError(body.currentRevision, latest);
+        }
         throw new Error(body?.error ?? `Save failed (${response.status})`);
       }
       const saved = (await response.json()) as Deck;
@@ -560,34 +605,51 @@ function putDeck(deck: Deck, expectedRevision?: number): Promise<Deck> {
   return inflight;
 }
 
+const MAX_CONFLICT_RETRIES = 3;
+
+/**
+ * A save was refused because someone else saved first. Merge their version with what is on
+ * screen *right now* (not the copy we tried to send, which may be stale by the time the
+ * answer arrives), then save again, up to a few times if it keeps racing.
+ */
 async function resolveConflictAndRetry(
-  conflict: HttpRevisionConflictError,
-  attemptedDeck: Deck,
+  firstConflict: HttpRevisionConflictError,
   retrySave: (mergedDeck: Deck, expectedRevision: number) => Promise<Deck | null>,
 ): Promise<Deck> {
-  const merged = editor.applyRemoteDeck(conflict.deck, {
-    baseDeck: lastSyncedDeck,
-    dirtyComponentIds,
-    localDeck: attemptedDeck,
-    status: "Synced",
-  });
-  recordDeckVersion(conflict.deck);
+  let conflict = firstConflict;
+  for (let attempt = 0; ; attempt++) {
+    const merged = editor.applyRemoteDeck(conflict.deck, {
+      baseDeck: lastSyncedDeck,
+      dirtyComponentIds,
+      status: "Synced",
+    });
+    if (merged.conflicts.length) setStatus(mergeStatusMessage(merged, "Synced"));
+    recordDeckVersion(conflict.deck);
 
-  if (!merged.hasPreservedLocalChanges) {
-    dirtyComponentIds.clear();
-    return conflict.deck;
-  }
+    if (!merged.hasPreservedLocalChanges) {
+      dirtyComponentIds = new Set();
+      return conflict.deck;
+    }
 
-  dirtyComponentIds = new Set(merged.preservedLocalIds);
-  const toSave = deckForSave(merged.deck);
-  const retried = await retrySave(toSave, conflict.currentRevision);
-  if (retried) {
-    recordDeckVersion(retried);
-    dirtyComponentIds.clear();
-    return retried;
+    dirtyComponentIds = new Set(merged.preservedLocalIds);
+    const toSave = deckForSave(merged.deck);
+    try {
+      const retried = await retrySave(toSave, conflict.currentRevision);
+      if (retried) {
+        recordDeckVersion(retried);
+        markSaved(toSave);
+        return retried;
+      }
+      markSaved(toSave);
+      return merged.deck;
+    } catch (error) {
+      if (error instanceof HttpRevisionConflictError && attempt + 1 < MAX_CONFLICT_RETRIES) {
+        conflict = error;
+        continue;
+      }
+      throw error;
+    }
   }
-  dirtyComponentIds.clear();
-  return merged.deck;
 }
 
 async function saveStandalone() {
@@ -602,10 +664,10 @@ async function saveStandalone() {
   let saved: Deck;
   try {
     saved = await putDeck(deck, expectedRevision);
-    dirtyComponentIds.clear();
+    markSaved(deck);
   } catch (error) {
     if (error instanceof HttpRevisionConflictError) {
-      saved = await resolveConflictAndRetry(error, deck, (mergedDeck, nextExpected) =>
+      saved = await resolveConflictAndRetry(error, (mergedDeck, nextExpected) =>
         putDeck(mergedDeck, nextExpected),
       );
     } else {
@@ -638,8 +700,10 @@ async function saveHosted(overrideDeck?: Deck) {
       callSaveTool: (d, expected) =>
         app.callServerTool({
           name: "save_deck",
-          arguments: expected !== undefined ? { deck: d, expectedRevision: expected } : { deck: d },
+          arguments:
+            expected !== undefined ? { deck: d, expectedRevision: expected, clientId } : { deck: d, clientId },
         }) as Promise<ToolResultLike>,
+      loadLatestDeck: (deckId) => loadFullDeck(deckId),
     });
 
   let effectiveDeck: Deck | null = null;
@@ -654,11 +718,11 @@ async function saveHosted(overrideDeck?: Deck) {
         id: effectiveId,
         revision: savedRevision ?? deck.revision,
       };
-      dirtyComponentIds.clear();
+      markSaved(deck);
     }
   } catch (error) {
     if (error instanceof HttpRevisionConflictError) {
-      effectiveDeck = await resolveConflictAndRetry(error, deck, async (mergedDeck, nextExpected) => {
+      effectiveDeck = await resolveConflictAndRetry(error, async (mergedDeck, nextExpected) => {
         const res = await runSave(mergedDeck, nextExpected);
         return res.deck ?? (res.deckId ? { ...mergedDeck, id: res.deckId, revision: res.revision ?? nextExpected + 1 } : null);
       });
@@ -672,7 +736,11 @@ async function saveHosted(overrideDeck?: Deck) {
     recordDeckVersion(effectiveDeck);
     editor.adoptId(effectiveId);
     if (effectiveDeck.revision) editor.deck.revision = effectiveDeck.revision;
-    layoutState = needsFlatten(editor.deck) ? "provisional" : "ready";
+    // Only a save that went through can make the canvas "ready" for the assistant.
+    layoutState =
+      needsFlatten(editor.deck) || editor.isFlattening || effectiveDeck.layoutState === "provisional"
+        ? "provisional"
+        : "ready";
     watchDeck(effectiveDeck);
     void syncModelContext(effectiveDeck, layoutState);
   }
@@ -959,8 +1027,7 @@ async function retryRecoverDeck(deckId: string, deckUrl?: string) {
     hostConnected,
     fallbackDeckId: deckId,
     fetchDeckById,
-    callReadCanvasTool: (id) =>
-      app.callServerTool({ name: "read_canvas", arguments: { deckId: id, includeDeck: true } }) as Promise<ToolResultLike>,
+    callReadCanvasTool,
   });
   if (outcome.status === "loaded") {
     applyLoadedHostedDeck(outcome.deck, "Ready");
@@ -1011,8 +1078,7 @@ async function handleToolResult(result: ToolResultLike) {
     hostConnected,
     fallbackDeckId: pendingToolDeckId ?? lastRecoverableDeckId,
     fetchDeckById,
-    callReadCanvasTool: (deckId) =>
-      app.callServerTool({ name: "read_canvas", arguments: { deckId, includeDeck: true } }) as Promise<ToolResultLike>,
+    callReadCanvasTool,
   });
   if (outcome.status === "loaded") {
     applyLoadedHostedDeck(outcome.deck, "Ready");
@@ -1120,20 +1186,43 @@ app.ontoolcancelled = () => {
   });
 };
 
-// Immediate post-flatten save: avoid waiting an extra 800 ms before publishing
-// the authoritative `layoutState: "ready"` model context with surviving IDs.
+// Immediate post-flatten save. The canvas only becomes "ready" for the assistant once the
+// measured layers are stored; if that save fails it stays provisional and is retried.
+let flattenRetryTimer: number | undefined;
+let flattenRetryAttempt = 0;
+const MAX_FLATTEN_RETRIES = 5;
+
+function scheduleFlattenRetry() {
+  if (flattenRetryAttempt >= MAX_FLATTEN_RETRIES) return;
+  flattenRetryAttempt += 1;
+  window.clearTimeout(flattenRetryTimer);
+  flattenRetryTimer = window.setTimeout(() => {
+    flattenRetryTimer = undefined;
+    if (needsFlatten(editor.deck) || editor.isFlattening) return;
+    void saveHosted(editor.getDeck())
+      .then(() => {
+        flattenRetryAttempt = 0;
+      })
+      .catch(() => scheduleFlattenRetry());
+  }, 2000 * flattenRetryAttempt);
+}
+
 editor.onFlattenComplete = (flattened) => {
   if (!standalone && !hostedDeckLoaded) return;
   window.clearTimeout(autosave);
   autosave = undefined;
+  window.clearTimeout(flattenRetryTimer);
+  flattenRetryAttempt = 0;
   const run = standalone ? saveStandalone() : saveHosted(flattened);
   void run
     .then(() => {
-      layoutState = "ready";
+      if (standalone) layoutState = "ready";
     })
     .catch(() => {
-      layoutState = "ready";
-      void syncModelContext(flattened, "ready");
+      layoutState = "provisional";
+      if (standalone) return;
+      void syncModelContext(flattened, "provisional");
+      scheduleFlattenRetry();
     });
 };
 

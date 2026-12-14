@@ -5,7 +5,7 @@ import { htmlToDeck } from "./html.ts";
 import { pptxToDeck } from "./pptx-import.ts";
 import { sampleDeck } from "./sample.ts";
 import type { CanvasMode, Deck, DeckSource } from "./types.ts";
-import { SLIDE_HEIGHT, SLIDE_WIDTH, emptyDeck, emptySlide } from "./types.ts";
+import { SLIDE_HEIGHT, SLIDE_WIDTH, deckHasUnmeasuredLayout, emptyDeck, emptySlide } from "./types.ts";
 
 /**
  * Deck storage keyed by deck id.
@@ -25,7 +25,13 @@ export const MAX_REVISION_HISTORY = 20;
 export type SaveDeckOptions = {
   source?: DeckSource;
   expectedRevision?: number;
+  /** Identifies the editor session that wrote this version, so it can recognise its own echo. */
+  clientId?: string;
+  /** Reject the write when the deck already exists and no `expectedRevision` was supplied. */
+  requireRevision?: boolean;
 };
+
+export type DeckChange = { clientId?: string };
 
 export type RevisionHistoryEntry = {
   revision: number;
@@ -61,6 +67,19 @@ export class RevisionConflictError extends Error {
   }
 }
 
+export class RevisionRequiredError extends Error {
+  readonly code = "revision_required" as const;
+  readonly deckId: string;
+  readonly currentRevision: number;
+
+  constructor(deckId: string, currentRevision: number) {
+    super(`Saving deck ${deckId} needs expectedRevision (current is ${currentRevision}); read the canvas first`);
+    this.name = "RevisionRequiredError";
+    this.deckId = deckId;
+    this.currentRevision = currentRevision;
+  }
+}
+
 export class RollbackUnavailableError extends Error {
   readonly code = "rollback_unavailable" as const;
   readonly deckId: string;
@@ -80,7 +99,7 @@ export class RollbackUnavailableError extends Error {
 }
 
 type Entry<T> = { value: T; expires: number };
-type DeckListener = (deck: Deck) => void;
+type DeckListener = (deck: Deck, change: DeckChange) => void;
 
 type PdfHtmlSnapshot = { html: string; title: string };
 
@@ -178,6 +197,7 @@ function loadFromDisk() {
       if (isValidDeckId(entry?.value?.id) && entry.expires > now) {
         entry.value.revision = entry.value.revision ?? 1;
         entry.value.mode = entry.value.mode ?? "free";
+        entry.value.layoutState = deckHasUnmeasuredLayout(entry.value) ? "provisional" : "ready";
         decks.set(entry.value.id, entry);
         recordRevisionSnapshot(entry.value);
       } else {
@@ -230,6 +250,10 @@ function normalize(deck: Deck, id: string, source: DeckSource, revision: number)
     mode: deck.mode ?? "free",
     revision,
     source,
+    layoutState:
+      deckHasUnmeasuredLayout(deck) || (source === "user" && deck.layoutState === "provisional")
+        ? "provisional"
+        : "ready",
     updatedAt: new Date().toISOString(),
     slides: deck.slides.map((slide, index) => ({
       ...slide,
@@ -239,20 +263,20 @@ function normalize(deck: Deck, id: string, source: DeckSource, revision: number)
   };
 }
 
-function notify(deck: Deck) {
+function notify(deck: Deck, change: DeckChange = {}) {
   if (!deck.id) return;
   const set = listeners.get(deck.id);
   if (!set?.size) return;
   for (const listener of [...set]) {
     try {
-      listener(deck);
+      listener(deck, change);
     } catch (error) {
       console.error("Deck listener error:", error);
     }
   }
 }
 
-function put(deck: Deck): Deck {
+function put(deck: Deck, change: DeckChange = {}): Deck {
   prune(decks, true);
   const entry = { value: deck, expires: Date.now() + DECK_TTL_MS };
   // Re-insert so Map iteration order always reflects the most recent write.
@@ -260,7 +284,7 @@ function put(deck: Deck): Deck {
   decks.set(deck.id!, entry);
   recordRevisionSnapshot(deck);
   persist(entry);
-  notify(deck);
+  notify(deck, change);
   return deck;
 }
 
@@ -273,26 +297,37 @@ function saveImpl(
   let deck: Deck;
   let source: DeckSource = "user";
   let expectedRevision: number | undefined;
+  let clientId: string | undefined;
+  let requireRevision = false;
 
   if (typeof deckOrId === "string") {
     explicitId = deckOrId;
     deck = deckOrSourceOrOptions as Deck;
     source = maybeOptions?.source ?? "user";
     expectedRevision = maybeOptions?.expectedRevision;
+    clientId = maybeOptions?.clientId;
+    requireRevision = Boolean(maybeOptions?.requireRevision);
   } else {
     deck = deckOrId;
     if (typeof deckOrSourceOrOptions === "string") {
       source = deckOrSourceOrOptions;
       expectedRevision = maybeOptions?.expectedRevision;
+      clientId = maybeOptions?.clientId;
+      requireRevision = Boolean(maybeOptions?.requireRevision);
     } else if (deckOrSourceOrOptions && typeof deckOrSourceOrOptions === "object") {
       const opts = deckOrSourceOrOptions as SaveDeckOptions;
       source = opts.source ?? "user";
       expectedRevision = opts.expectedRevision;
+      clientId = opts.clientId;
+      requireRevision = Boolean(opts.requireRevision);
     }
   }
 
   const candidateId = explicitId ?? deck.id;
   const existing = deckStore.get(candidateId);
+  if (existing && expectedRevision === undefined && requireRevision) {
+    throw new RevisionRequiredError(existing.id!, existing.revision ?? 1);
+  }
   if (expectedRevision !== undefined && existing) {
     const currentRevision = existing.revision ?? 1;
     if (currentRevision !== expectedRevision) {
@@ -303,7 +338,7 @@ function saveImpl(
   const id = existing?.id ?? (candidateId && ID_PATTERN.test(candidateId) ? candidateId : newId());
   const nextRevision = Math.max(existing?.revision ?? 0, deck.revision ?? 0) + 1;
   const mode = deck.mode ?? existing?.mode ?? "free";
-  return put(normalize({ ...deck, mode, rawHtml: deck.rawHtml }, id, source, nextRevision));
+  return put(normalize({ ...deck, mode, rawHtml: deck.rawHtml }, id, source, nextRevision), { clientId });
 }
 
 export interface DeckStore {

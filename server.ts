@@ -24,7 +24,7 @@ import {
 } from "./src/patch-contract.ts";
 import { buildCanvasOutline, hasRole, layerRole, sectionBands } from "./src/canvas-outline.ts";
 import { fitResult } from "./src/mcp-budget.ts";
-import { deckStore, RevisionConflictError, RollbackUnavailableError } from "./src/store.ts";
+import { deckStore, RevisionConflictError, RevisionRequiredError, RollbackUnavailableError } from "./src/store.ts";
 import { renderCanvasSnapshot, type CanvasSnapshotResult, type SnapshotOptions } from "./src/visual-snapshot.ts";
 import { componentAction, type CanvasMode, type Deck } from "./src/types.ts";
 
@@ -52,6 +52,7 @@ const deckSchema = z.object({
   source: z.enum(["sample", "user", "agent"]).optional(),
   updatedAt: z.string().optional(),
   rawHtml: z.string().optional(),
+  layoutState: z.enum(["provisional", "ready"]).optional(),
   fontCss: z.string().optional(),
   customFontUrls: z.array(z.string()).optional(),
   slides: z.array(z.record(z.string(), z.unknown())),
@@ -294,8 +295,12 @@ async function applyDeckUpdate(
  */
 export const MAX_INLINE_DECK_BYTES = 24_000;
 
-export function shouldOmitInlineDeck(deck: Deck, baseUrl: string): boolean {
-  if (!baseUrl.trim()) return false;
+/**
+ * Compact hydration is independent of PUBLIC_URL: a large deck is never inlined
+ * into a tool result. The canvas recovers the full deck through the app-only
+ * `load_deck` tool (or the hosted GET /api/decks/:id when a public URL exists).
+ */
+export function shouldOmitInlineDeck(deck: Deck, _baseUrl = ""): boolean {
   return Buffer.byteLength(JSON.stringify(deck), "utf8") > MAX_INLINE_DECK_BYTES;
 }
 
@@ -359,7 +364,7 @@ const readSchema = {
   offset: z.int().nonnegative().optional(),
   detailOffset: z.int().nonnegative().optional().describe("Continue an oversized component JSON string at nextDetailOffset, keeping componentIds and offset unchanged"),
   includeHtml: z.boolean().optional().describe("Opt in to exported HTML (may be truncated); default false"),
-  includeDeck: z.boolean().optional().describe("Full unbounded deck JSON for editor recovery only; default false"),
+  includeDeck: z.boolean().optional().describe("App recovery only, not for model calls: full unbounded deck JSON, exempt from the 48 KB budget; default false"),
 };
 const readInput = z.object(readSchema);
 const readInputSchema = readInput.meta({ required: ["deckId"] });
@@ -608,8 +613,15 @@ export function createServer(baseUrl = ""): McpServer {
       try {
         const requestedMode = input.mode ?? input.canvasMode;
         if (input.deckId) {
-          const hasUpdates = Boolean(input.file || input.html?.trim() || input.title || requestedMode);
+          const current = deckStore.get(input.deckId);
+          const hasUpdates = Boolean(
+            input.file ||
+              input.html?.trim() ||
+              (input.title && input.title !== current?.title) ||
+              (requestedMode && requestedMode !== (current?.mode ?? "free")),
+          );
           if (hasUpdates) {
+            if (current && input.expectedRevision === undefined) return missingRevision(current, "open_slide_canvas");
             const updated = await applyDeckUpdate(input.deckId, { ...input, mode: requestedMode }, input.expectedRevision);
             return deckResult(updated, "Updated the canvas in place.", baseUrl);
           }
@@ -1108,10 +1120,65 @@ export function createServer(baseUrl = ""): McpServer {
     {
       ...toolHints("Save deck (internal)", "write"),
       description: "Internal: the canvas UI persists its edits with this. Do not call it yourself.",
-      inputSchema: { deck: deckSchema },
+      inputSchema: {
+        deck: deckSchema,
+        expectedRevision: z.number().int().min(0).optional(),
+        clientId: z.string().max(64).optional(),
+      },
       _meta: { ui: { resourceUri: CANVAS_URI, visibility: ["app"] } },
     },
-    async ({ deck }) => deckResult(deckStore.save(deck as Deck, "user"), "Saved.", baseUrl),
+    async ({ deck, expectedRevision, clientId }) => {
+      try {
+        const saved = deckStore.save(deck as Deck, {
+          source: "user",
+          expectedRevision,
+          clientId: clientId && /^[\w-]{6,64}$/.test(clientId) ? clientId : undefined,
+          requireRevision: true,
+        });
+        return deckResult(saved, "Saved.", baseUrl);
+      } catch (error) {
+        if (error instanceof RevisionConflictError) {
+          return {
+            isError: true,
+            content: [{ type: "text" as const, text: "The canvas changed since it was loaded. Merge the latest version and retry." }],
+            structuredContent: {
+              error: "revision_conflict",
+              code: "revision_conflict",
+              currentRevision: error.currentRevision,
+              deck: error.deck,
+            },
+          };
+        }
+        if (error instanceof RevisionRequiredError) {
+          return {
+            isError: true,
+            content: [{ type: "text" as const, text: "Reload the latest version before saving." }],
+            structuredContent: { error: "revision_required", code: "revision_required", currentRevision: error.currentRevision },
+          };
+        }
+        return errorResult(error instanceof Error ? error.message : String(error));
+      }
+    },
+  );
+
+  // App-only full-deck loader for compact hydration and recovery. Hidden from the model.
+  registerAppTool(
+    server,
+    "load_deck",
+    {
+      ...toolHints("Load deck (internal)", "read"),
+      description: "Internal: the canvas UI loads the full deck with this when the tool result was compact. Do not call it yourself.",
+      inputSchema: { deckId: z.string() },
+      _meta: { ui: { resourceUri: CANVAS_URI, visibility: ["app"] } },
+    },
+    async ({ deckId }) => {
+      const deck = deckStore.get(deckId);
+      if (!deck) return unknownDeck(deckId);
+      return {
+        content: [{ type: "text" as const, text: `Loaded deck ${deck.id} at revision ${deck.revision ?? 1}.` }],
+        structuredContent: { deckId: deck.id, revision: deck.revision ?? 1, deck },
+      };
+    },
   );
 
   registerModelProtocol(server);

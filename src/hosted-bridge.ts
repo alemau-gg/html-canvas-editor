@@ -28,12 +28,30 @@ export class HttpRevisionConflictError extends Error {
   }
 }
 
+export type MergeConflict = {
+  scope: "component" | "slide" | "deck";
+  /** Component id (component scope) or slide id (slide scope). */
+  id?: string;
+  slideId?: string;
+  /** Fields where both sides changed differently; "*" means a whole layer or page. */
+  fields: string[];
+  /** What happened to the local change: remote kept, or the page/layer was removed on one side. */
+  reason: "both_changed" | "removed_remotely" | "changed_remotely";
+};
+
 export type ThreeWayMergeResult = {
   deck: Deck;
   preservedLocalIds: string[];
   conflictedIds: string[];
+  conflicts: MergeConflict[];
   hasPreservedLocalChanges: boolean;
 };
+
+/** Plain-language status for a merge; no revision/merge jargon. */
+export function mergeStatusMessage(merged: Pick<ThreeWayMergeResult, "conflicts">, fallback: string): string {
+  if (merged.conflicts.length === 0) return fallback;
+  return "Brought in the latest changes. Some of your edits overlapped — press Undo to get your version back.";
+}
 
 function componentsEqual(a: SlideComponent | undefined, b: SlideComponent | undefined): boolean {
   if (a === b) return true;
@@ -72,11 +90,58 @@ export function diffDirtyComponentIds(baseDeck: Deck | null | undefined, current
   return dirty;
 }
 
+const DECK_FIELDS_NOT_MERGED = new Set(["slides", "id", "revision", "source", "updatedAt", "rawHtml", "layoutState"]);
+const SLIDE_FIELDS_NOT_MERGED = new Set(["components", "id"]);
+
+function valuesEqual(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (a === undefined || b === undefined) return false;
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
 /**
- * Component-level 3-way merge of unsaved local edits onto a newer remote deck:
- * - If only the user changed component A and only the assistant changed component B, BOTH survive.
- * - If both user and assistant changed the exact same component, remote wins (`conflictedIds`).
- * - Always keeps remote's authoritative revision, updatedAt, source, and newly inserted assistant layers.
+ * Field-by-field 3-way merge of two plain objects onto a clone of `remote`.
+ * A change made on one side only is taken; both sides changing the same field
+ * differently keeps remote and reports the field.
+ */
+function mergeFields<T extends Record<string, unknown>>(
+  base: T | undefined,
+  local: T,
+  remote: T,
+  skip: ReadonlySet<string>,
+): { value: T; preserved: boolean; conflictFields: string[] } {
+  const value = structuredClone(remote);
+  let preserved = false;
+  const conflictFields: string[] = [];
+  if (!base) return { value, preserved, conflictFields };
+  const keys = new Set([...Object.keys(base), ...Object.keys(local), ...Object.keys(remote)]);
+  for (const key of keys) {
+    if (skip.has(key)) continue;
+    const b = base[key];
+    const l = local[key];
+    const r = remote[key];
+    const localChanged = !valuesEqual(l, b);
+    if (!localChanged) continue;
+    if (!valuesEqual(r, b)) {
+      if (!valuesEqual(l, r)) conflictFields.push(key);
+      continue;
+    }
+    if (l === undefined) delete (value as Record<string, unknown>)[key];
+    else (value as Record<string, unknown>)[key] = structuredClone(l);
+    preserved = true;
+  }
+  return { value, preserved, conflictFields };
+}
+
+/**
+ * 3-way merge of unsaved local edits onto a newer remote deck, down to single fields:
+ * - Decks: title, size and other deck-wide settings merge per field.
+ * - Pages: background/size/notes merge per field; added, removed and reordered pages are kept
+ *   unless the other side also touched them (then the remote version wins and it is reported).
+ * - Layers: if the user moved a layer and the assistant restyled it, BOTH changes survive.
+ *   Only the very same field changed differently on both sides goes to remote (`conflicts`).
+ * - Always keeps remote's authoritative revision, updatedAt, source, and newly inserted layers.
+ * Without a base deck the merge falls back to `dirtyComponentIds`.
  */
 export function mergeDecksThreeWay(params: {
   baseDeck?: Deck | null;
@@ -86,78 +151,119 @@ export function mergeDecksThreeWay(params: {
 }): ThreeWayMergeResult {
   const { baseDeck, localDeck, remoteDeck, dirtyComponentIds } = params;
   const preservedLocalIds = new Set<string>();
-  const conflictedIds = new Set<string>();
+  const conflicts: MergeConflict[] = [];
   let hasPreservedLocalChanges = false;
+  const base = baseDeck ?? undefined;
+  const isDirty = (id: string) => Boolean(dirtyComponentIds?.has(id));
 
-  const hasExplicitDirty = Boolean(dirtyComponentIds && dirtyComponentIds.size > 0);
-  const autoDirty = baseDeck ? diffDirtyComponentIds(baseDeck, localDeck) : new Set<string>();
-  const effectiveDirty = new Set<string>([...(dirtyComponentIds ?? []), ...autoDirty]);
-
-  const titleLocallyChanged = Boolean(
-    baseDeck && localDeck.title !== baseDeck.title && remoteDeck.title === baseDeck.title,
-  );
-  if (titleLocallyChanged) hasPreservedLocalChanges = true;
-
-  if (effectiveDirty.size === 0 && !titleLocallyChanged) {
+  if (!base && !(dirtyComponentIds && dirtyComponentIds.size > 0)) {
     return {
       deck: structuredClone(remoteDeck),
       preservedLocalIds: [],
       conflictedIds: [],
+      conflicts: [],
       hasPreservedLocalChanges: false,
     };
   }
 
-  const mergedSlides: Slide[] = remoteDeck.slides.map((remoteSlide, index) => {
-    const localSlide = findMatchingSlide(localDeck.slides, remoteSlide, index);
-    if (!localSlide) return structuredClone(remoteSlide);
-    const baseSlide = findMatchingSlide(baseDeck?.slides, remoteSlide, index);
+  // Deck-wide fields.
+  const deckFields = mergeFields(
+    base as Record<string, unknown> | undefined,
+    localDeck as unknown as Record<string, unknown>,
+    remoteDeck as unknown as Record<string, unknown>,
+    DECK_FIELDS_NOT_MERGED,
+  );
+  if (deckFields.preserved) hasPreservedLocalChanges = true;
+  if (deckFields.conflictFields.length) {
+    conflicts.push({ scope: "deck", fields: deckFields.conflictFields, reason: "both_changed" });
+  }
+
+  const matchPair = (list: Slide[] | undefined, slide: Slide, index: number, otherLength: number) => {
+    if (!list?.length) return undefined;
+    const byId = list.find((s) => s.id === slide.id);
+    if (byId) return byId;
+    if (list.length === 1 && otherLength === 1 && index === 0) return list[0];
+    return undefined;
+  };
+
+  const mergeSlide = (remoteSlide: Slide, localSlide: Slide, baseSlide: Slide | undefined): Slide => {
+    const props = mergeFields(
+      baseSlide as unknown as Record<string, unknown> | undefined,
+      localSlide as unknown as Record<string, unknown>,
+      remoteSlide as unknown as Record<string, unknown>,
+      SLIDE_FIELDS_NOT_MERGED,
+    );
+    if (props.preserved) hasPreservedLocalChanges = true;
+    if (props.conflictFields.length) {
+      conflicts.push({ scope: "slide", id: remoteSlide.id, fields: props.conflictFields, reason: "both_changed" });
+    }
 
     const baseMap = new Map((baseSlide?.components ?? []).map((c) => [c.id, c]));
     const localMap = new Map(localSlide.components.map((c) => [c.id, c]));
     const remoteMap = new Map(remoteSlide.components.map((c) => [c.id, c]));
-
     const nextComponents: SlideComponent[] = [];
-    const seen = new Set<string>();
 
     // Walk remote order first so assistant z-order & new insertions stay intact.
     for (const remoteComp of remoteSlide.components) {
       const id = remoteComp.id;
-      seen.add(id);
-      const baseComp = baseMap.get(id);
       const localComp = localMap.get(id);
-
-      const localChanged = baseSlide
-        ? !componentsEqual(localComp, baseComp) || Boolean(dirtyComponentIds?.has(id))
-        : Boolean(hasExplicitDirty && dirtyComponentIds?.has(id));
-      const remoteChanged = baseSlide ? !componentsEqual(remoteComp, baseComp) : false;
-
-      if (localChanged && !remoteChanged) {
-        if (localComp) {
+      const baseComp = baseMap.get(id);
+      if (!baseSlide) {
+        if (localComp && isDirty(id)) {
           nextComponents.push(structuredClone(localComp));
-          preservedLocalIds.add(id);
-          hasPreservedLocalChanges = true;
-        } else if (baseSlide && baseComp) {
-          // User deleted this component locally and remote did not touch it.
           preservedLocalIds.add(id);
           hasPreservedLocalChanges = true;
         } else {
           nextComponents.push(structuredClone(remoteComp));
         }
-      } else if (localChanged && remoteChanged) {
-        // Both modified the exact same component: remote wins; pre-merge stays in Undo stack.
+        continue;
+      }
+      if (!baseComp) {
         nextComponents.push(structuredClone(remoteComp));
-        conflictedIds.add(id);
-      } else {
-        nextComponents.push(structuredClone(remoteComp));
+        if (localComp && !componentsEqual(localComp, remoteComp)) {
+          conflicts.push({ scope: "component", id, slideId: remoteSlide.id, fields: ["*"], reason: "both_changed" });
+        }
+        continue;
+      }
+      if (!localComp) {
+        // User deleted the layer.
+        if (componentsEqual(remoteComp, baseComp)) {
+          preservedLocalIds.add(id);
+          hasPreservedLocalChanges = true;
+        } else {
+          nextComponents.push(structuredClone(remoteComp));
+          conflicts.push({ scope: "component", id, slideId: remoteSlide.id, fields: ["*"], reason: "changed_remotely" });
+        }
+        continue;
+      }
+      const fields = mergeFields(
+        baseComp as unknown as Record<string, unknown>,
+        localComp as unknown as Record<string, unknown>,
+        remoteComp as unknown as Record<string, unknown>,
+        new Set(["id"]),
+      );
+      nextComponents.push(fields.value as unknown as SlideComponent);
+      if (fields.preserved) {
+        preservedLocalIds.add(id);
+        hasPreservedLocalChanges = true;
+      }
+      if (fields.conflictFields.length) {
+        conflicts.push({ scope: "component", id, slideId: remoteSlide.id, fields: fields.conflictFields, reason: "both_changed" });
       }
     }
 
-    // Preserve brand-new components added locally by the user that do not exist on base or remote.
+    // Layers deleted remotely that the user edited, and layers the user added.
     for (const localComp of localSlide.components) {
       const id = localComp.id;
-      if (seen.has(id) || remoteMap.has(id)) continue;
-      const existedInBase = baseMap.has(id);
-      const isUserAddition = baseSlide ? !existedInBase : Boolean(dirtyComponentIds?.has(id));
+      if (remoteMap.has(id)) continue;
+      const baseComp = baseMap.get(id);
+      if (baseSlide && baseComp) {
+        if (!componentsEqual(localComp, baseComp)) {
+          conflicts.push({ scope: "component", id, slideId: remoteSlide.id, fields: ["*"], reason: "removed_remotely" });
+        }
+        continue;
+      }
+      const isUserAddition = baseSlide ? true : isDirty(id);
       if (isUserAddition) {
         nextComponents.push(structuredClone(localComp));
         preservedLocalIds.add(id);
@@ -165,24 +271,105 @@ export function mergeDecksThreeWay(params: {
       }
     }
 
-    return {
-      ...structuredClone(remoteSlide),
-      components: nextComponents,
-    };
+    return { ...(props.value as unknown as Slide), components: nextComponents };
+  };
+
+  const remoteSlides = remoteDeck.slides;
+  const localSlides = localDeck.slides;
+  const baseSlides = base?.slides;
+  const matchedLocal = new Set<Slide>();
+  const mergedRemote: Array<{ slide: Slide; remoteSlide: Slide; localSlide?: Slide }> = [];
+
+  remoteSlides.forEach((remoteSlide, index) => {
+    const localSlide = matchPair(localSlides, remoteSlide, index, remoteSlides.length);
+    const baseSlide = matchPair(baseSlides, remoteSlide, index, localSlides.length);
+    if (!localSlide) {
+      if (baseSlide) {
+        if (slidesEqual(remoteSlide, baseSlide)) {
+          // Deleted locally, untouched remotely: stays deleted.
+          hasPreservedLocalChanges = true;
+          return;
+        }
+        conflicts.push({ scope: "slide", id: remoteSlide.id, fields: ["*"], reason: "changed_remotely" });
+      }
+      mergedRemote.push({ slide: structuredClone(remoteSlide), remoteSlide });
+      return;
+    }
+    matchedLocal.add(localSlide);
+    mergedRemote.push({ slide: mergeSlide(remoteSlide, localSlide, baseSlide), remoteSlide, localSlide });
   });
 
+  // Local-only slides: added by the user (keep) or deleted remotely (drop; report when edited).
+  const localOnly = localSlides.filter((slide) => !matchedLocal.has(slide));
+  const added = new Set<Slide>();
+  localOnly.forEach((slide) => {
+    const baseSlide = baseSlides?.find((candidate) => candidate.id === slide.id);
+    if (baseSlide) {
+      if (!slidesEqual(slide, baseSlide)) {
+        conflicts.push({ scope: "slide", id: slide.id, fields: ["*"], reason: "removed_remotely" });
+      }
+      return;
+    }
+    if (base || [...slide.components].some((c) => isDirty(c.id))) added.add(slide);
+  });
+
+  // Order: follow the user's order only when only the user reordered.
+  let ordered = mergedRemote;
+  if (base) {
+    const common = mergedRemote.filter((entry) => entry.localSlide).map((entry) => entry.slide.id);
+    const orderOf = (list: Slide[]) => list.map((s) => s.id).filter((id) => common.includes(id));
+    const baseOrder = orderOf(base.slides);
+    const localOrder = orderOf(localSlides);
+    const remoteOrder = orderOf(remoteSlides);
+    const sameSet = baseOrder.length === common.length;
+    if (sameSet && !valuesEqual(localOrder, baseOrder) && valuesEqual(remoteOrder, baseOrder)) {
+      const rank = new Map(localOrder.map((id, i) => [id, i]));
+      const matched = mergedRemote.filter((entry) => entry.localSlide).sort((a, b) => rank.get(a.slide.id)! - rank.get(b.slide.id)!);
+      let cursor = 0;
+      ordered = mergedRemote.map((entry) => (entry.localSlide ? matched[cursor++]! : entry));
+      hasPreservedLocalChanges = true;
+    }
+  }
+  const mergedSlides = ordered.map((entry) => entry.slide);
+  localSlides.forEach((slide, index) => {
+    if (!added.has(slide)) return;
+    const clone = structuredClone(slide);
+    for (const c of clone.components) preservedLocalIds.add(c.id);
+    // Insert after the closest earlier local slide that survived.
+    let insertAt = 0;
+    for (let i = index - 1; i >= 0; i--) {
+      const prev = localSlides[i]!;
+      const entry = ordered.find((candidate) => candidate.localSlide === prev);
+      const prevId = entry ? entry.slide.id : added.has(prev) ? prev.id : undefined;
+      const position = prevId === undefined ? -1 : mergedSlides.findIndex((candidate) => candidate.id === prevId);
+      if (position >= 0) {
+        insertAt = position + 1;
+        break;
+      }
+    }
+    mergedSlides.splice(insertAt, 0, clone);
+    hasPreservedLocalChanges = true;
+  });
+
+  if (mergedSlides.length === 0) mergedSlides.push(structuredClone(remoteSlides[0] ?? localSlides[0]!));
+
   const mergedDeck: Deck = {
-    ...structuredClone(remoteDeck),
-    title: titleLocallyChanged ? localDeck.title : remoteDeck.title,
+    ...(deckFields.value as unknown as Deck),
     slides: mergedSlides,
   };
 
+  const conflictedIds = conflicts.filter((c) => c.scope === "component" && c.id).map((c) => c.id!);
   return {
     deck: mergedDeck,
     preservedLocalIds: [...preservedLocalIds],
-    conflictedIds: [...conflictedIds],
+    conflictedIds: [...new Set(conflictedIds)],
+    conflicts,
     hasPreservedLocalChanges,
   };
+}
+
+function slidesEqual(a: Slide, b: Slide): boolean {
+  return valuesEqual(a, b);
 }
 
 /**
@@ -393,8 +580,10 @@ export async function saveHostedDeck(options: {
   hostConnected: boolean;
   putDeck: (deck: Deck, expectedRevision?: number) => Promise<Deck>;
   callSaveTool: (deck: Deck, expectedRevision?: number) => Promise<ToolResultLike>;
+  /** Loads the latest stored deck; used when the server asks for a fresh revision without sending the deck. */
+  loadLatestDeck?: (deckId: string) => Promise<Deck | null>;
 }): Promise<SaveHostedResult> {
-  const { deck, expectedRevision, serverBase, hostConnected, putDeck, callSaveTool } = options;
+  const { deck, expectedRevision, serverBase, hostConnected, putDeck, callSaveTool, loadLatestDeck } = options;
   let httpError: unknown = null;
 
   if (serverBase && deck.id) {
@@ -420,6 +609,18 @@ export async function saveHostedDeck(options: {
   try {
     const result = await callSaveTool(deck, expectedRevision);
     if (result.isError) {
+      const structured = result.structuredContent as
+        | { code?: unknown; error?: unknown; currentRevision?: unknown; deck?: unknown }
+        | undefined;
+      const kind = structured?.code ?? structured?.error;
+      if ((kind === "revision_conflict" || kind === "revision_required") && typeof structured?.currentRevision === "number") {
+        const latest = isDeckObject(structured.deck)
+          ? structured.deck
+          : deck.id && loadLatestDeck
+            ? await loadLatestDeck(deck.id)
+            : null;
+        if (latest) throw new HttpRevisionConflictError(structured.currentRevision, latest);
+      }
       const text = result.content?.find((part) => part.type === "text" && typeof part.text === "string")?.text;
       throw new Error(text || "Could not save changes");
     }

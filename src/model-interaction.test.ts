@@ -27,7 +27,7 @@ async function connect(t: TestContext) {
 }
 
 const toolNames = ["open_slide_canvas", "read_canvas", "patch_canvas", "update_canvas", "snapshot_canvas", "undo_canvas", "export_slides_html",
-  "export_slides_pptx", "export_slides_pdf", "save_deck", "get_canvas_guide"];
+  "export_slides_pptx", "export_slides_pdf", "save_deck", "load_deck", "get_canvas_guide"];
 
 test("initialize instructions resolve to registered tools and resources without repeating tool copy", async t => {
   const { client } = await connect(t);
@@ -71,7 +71,7 @@ test("tools have stable order, official hints, canonical ops schema and app-only
   assert.deepEqual(tools.find(t => t.name === "save_deck")!._meta?.ui,
     { resourceUri: "ui://html-canvas/editor.html", visibility: ["app"] });
   const deck = deckStore.create(boltonGuide(), "user");
-  assert.equal((await call("save_deck", { deck })).structuredContent?.revision, 2);
+  assert.equal((await call("save_deck", { deck, expectedRevision: 1 })).structuredContent?.revision, 2);
   const schema = tools.find(t => t.name === "patch_canvas")!.inputSchema;
   assert.ok(schema.required?.includes("ops"));
   assert.deepEqual(schema.required, ["deckId", "ops"]);

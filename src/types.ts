@@ -218,11 +218,25 @@ export type Deck = {
   source: DeckSource;
   updatedAt: string;
   rawHtml?: string;
+  /**
+   * Whether the layers on this canvas have been measured yet. `provisional`
+   * means freshly imported HTML that still has to be laid out by the editor;
+   * the outline of a provisional canvas is not trustworthy. Derived by the store.
+   */
+  layoutState?: "provisional" | "ready";
   /** `@import`/`@font-face` CSS the slides' text depends on. Carried along so
    *  the editor and the export wrap text exactly like the original did. */
   fontCss?: string;
   customFontUrls?: string[];
 };
+
+/** Pure check: does this deck still hold imported HTML that has not been laid out into layers? */
+export function deckHasUnmeasuredLayout(deck: Pick<Deck, "rawHtml" | "slides">): boolean {
+  return (
+    Boolean(deck.rawHtml) ||
+    deck.slides.some((slide) => slide.components.length === 1 && slide.components[0]?.type === "html")
+  );
+}
 
 export function uid(prefix = "id"): string {
   return `${prefix}-${crypto.randomUUID().slice(0, 8)}`;

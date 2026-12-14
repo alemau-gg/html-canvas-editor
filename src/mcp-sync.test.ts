@@ -150,6 +150,7 @@ test("open_slide_canvas with existing deckId and new html updates in place inste
       name: "open_slide_canvas",
       arguments: {
         deckId,
+        expectedRevision: 1,
         title: "Second Version",
         html: "<section class=\"slide\"><h1>Updated Slide One</h1></section>",
       },

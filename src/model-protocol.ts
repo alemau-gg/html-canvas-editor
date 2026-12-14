@@ -35,7 +35,7 @@ export function registerModelProtocol(server: McpServer) {
         if (remaining < 0) break;
         pages.push(page);
       }
-      const outline = { deckId: deck.id, revision: deck.revision ?? 1, mode: deck.mode ?? "free", slideCount: count, layoutState: "ready",
+      const outline = { deckId: deck.id, revision: deck.revision ?? 1, mode: deck.mode ?? "free", slideCount: count, layoutState: deck.layoutState ?? "ready",
         undoableRevisions: deckStore.getRevisionHistory(deck.id).map(h => h.revision).filter(r => r < (deck.revision ?? 1)).slice(-10),
         pages, truncated: pages.length < count || pages.some(p => p.landmarks.length < p.visibleCount),
         customFonts: collectDeckCustomFonts(deck).slice(0, 20).map(font => font.baseFamily.slice(0, 80)) };
