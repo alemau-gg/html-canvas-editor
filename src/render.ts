@@ -1,7 +1,8 @@
+import type { PresenterOptions } from "./presenter.ts";
 import { resolveComponentBorder } from "./color.ts";
-import { ANIMATION_KEYFRAMES } from "./html.ts";
+import { ANIMATION_KEYFRAMES, animationValue, bindActions, changePanel, controlMarkup } from "./html.ts";
 import type { SlideComponent } from "./types.ts";
-import { renderArrowSvgMarkup, syncArrowBounds } from "./types.ts";
+import { safeHref, slideSize, componentAction, renderArrowSvgMarkup, syncArrowBounds } from "./types.ts";
 
 const SAFE_INLINE_TAGS = new Set([
   "STRONG",
@@ -185,9 +186,11 @@ function sanitizeInlineNode(node: Node, doc: Document): Node | null {
     if (cleanStyle) el.setAttribute("style", cleanStyle);
   }
   if (tag === "A") {
-    const href = node.getAttribute("href") ?? "";
-    if (/^(https?:|mailto:|tel:|#|\/)/i.test(href.trim())) {
-      el.setAttribute("href", href.trim());
+    const href = safeHref(node.getAttribute("href"));
+    if (href) {
+      el.setAttribute("href", href);
+      el.setAttribute("rel", "noopener noreferrer");
+      el.setAttribute("target", node.getAttribute("target") === "_self" ? "_self" : "_blank");
     }
   }
   el.append(frag);
@@ -272,6 +275,26 @@ export function componentNode(component: SlideComponent, fillable = false): HTML
   if (normalized.backdropFilter) {
     el.style.backdropFilter = normalized.backdropFilter;
     (el.style as CSSStyleDeclaration & { webkitBackdropFilter?: string }).webkitBackdropFilter = normalized.backdropFilter;
+  }
+
+  el.hidden = !!(normalized.hidden || (fillable && normalized.controlDecoration));
+  if (fillable && normalized.controlMeta) {
+    el.innerHTML = controlMarkup(normalized.controlMeta, normalized.name);
+    return el;
+  }
+  if (fillable) {
+    const action = componentAction(normalized);
+    if (action) {
+      el.dataset.click = action.kind;
+      el.tabIndex = 0;
+      el.setAttribute("role", action.kind === "tab" ? "tab" : action.kind === "link" ? "link" : "button");
+      if (action.kind === "tab") el.setAttribute("aria-selected", String(!!action.active));
+      if (action.kind === "toggle") el.setAttribute("aria-expanded", String(!!action.open));
+    }
+  } else {
+    el.addEventListener("click", e => {
+      if ((e.target as Element).closest("a")) e.preventDefault();
+    });
   }
 
   if (normalized.type === "text" || normalized.type === "input") {
@@ -414,4 +437,148 @@ export function ensureAnimationKeyframes() {
   style.id = "ld-anim-keyframes";
   style.textContent = ANIMATION_KEYFRAMES;
   document.head.append(style);
+}
+
+/** A scrollable, sandbox-friendly viewer. Only editor-created fields persist;
+ * imported controls live in the preview copy and are discarded on exit. */
+export class InteractivePreview {
+  private root = document.createElement("div");
+  private viewport = document.createElement("div");
+  private page = document.createElement("div");
+  private index: number;
+  private resize = new ResizeObserver(() => this.fit());
+  private events = new AbortController();
+
+  constructor(private options: PresenterOptions) {
+    this.index = options.index;
+    ensureAnimationKeyframes();
+    this.root.className = "presenter interactive-preview";
+    this.root.tabIndex = -1;
+    this.root.setAttribute("role", "dialog");
+    this.root.setAttribute("aria-label", "Preview");
+    this.viewport.className = "preview-viewport";
+    this.page.className = "presenter-slide";
+    this.viewport.append(this.page);
+    this.root.append(this.viewport);
+    this.root.insertAdjacentHTML(
+      "beforeend",
+      `<div class="presenter-hud">
+      <button type="button" data-action="prev" aria-label="Previous page">←</button>
+      <span class="presenter-counter"></span>
+      <button type="button" data-action="next" aria-label="Next page">→</button>
+      <button type="button" data-action="fullscreen" aria-label="Full screen">⛶</button>
+      <button type="button" data-action="exit" aria-label="Exit preview">✕</button></div>`,
+    );
+    document.body.append(this.root);
+    this.show(this.index);
+    this.resize.observe(this.viewport);
+    this.root.focus();
+    bindActions(
+      this.page,
+      options.deck.slides,
+      () => this.index,
+      (i) => this.show(i),
+      changePanel,
+      true,
+    );
+    this.page.addEventListener("input", (e) => {
+      const field = e.target as HTMLInputElement;
+      const slide = options.deck.slides[this.index];
+      const c = slide.components.find((c) => c.id === field.closest<HTMLElement>(".el")?.dataset.id);
+      if (c?.controlMeta) {
+        if (field.type === "radio") {
+          for (const peer of slide.components) {
+            const meta = peer.controlMeta;
+            if (meta?.controlKind === "radio" && meta.name === field.name) meta.checked = false;
+          }
+        }
+        if (field.type === "checkbox" || field.type === "radio") c.controlMeta.checked = field.checked;
+        else if (field.type !== "password") c.controlMeta.value = field.value;
+      } else if (c?.type === "input") {
+        c.text = field.value;
+        options.onFill?.([{ slideId: slide.id, componentId: c.id, text: field.value }]);
+      }
+    });
+    this.root.addEventListener("click", (e) => {
+      const action = (e.target as HTMLElement).closest<HTMLElement>("[data-action]")?.dataset.action;
+      if (action === "exit") this.close();
+      else if (action === "fullscreen") this.fullscreen();
+      else if (action === "prev") this.step(-1);
+      else if (action === "next" || options.deck.mode === "slide") this.step(1);
+    });
+    window.addEventListener(
+      "keydown",
+      (e) => {
+        e.stopPropagation();
+        const target = e.target as HTMLElement;
+        if (e.key === "Escape") return this.close();
+        if (target.closest("input,textarea,select,button")) return;
+        if (target.closest("a,[data-click]") && ["Enter", " "].includes(e.key)) {
+          e.preventDefault();
+          target.click();
+        } else if (e.key === "ArrowLeft") this.step(-1);
+        else if (["ArrowRight", "Enter", " "].includes(e.key)) {
+          e.preventDefault();
+          this.step(1);
+        } else if (e.key === "f") this.fullscreen();
+      },
+      { capture: true, signal: this.events.signal },
+    );
+    if (options.deck.mode === "slide") this.fullscreen();
+  }
+
+  private fullscreen() {
+    if (document.fullscreenElement === this.root) void document.exitFullscreen().catch(() => {});
+    else if (document.fullscreenEnabled) void this.root.requestFullscreen().catch(() => {});
+  }
+
+  private step(direction: number) {
+    const pending = [...this.page.querySelectorAll<HTMLElement>(".pending")];
+    if (direction > 0 && pending.length) {
+      const step = Math.min(...pending.map((e) => Number(e.dataset.step)));
+      for (const el of pending) if (Number(el.dataset.step) === step) el.classList.remove("pending");
+    } else this.show(this.index + direction);
+  }
+
+  private fit() {
+    const { deck } = this.options;
+    const { width, height } = slideSize(deck, deck.slides[this.index]);
+    const scale = Math.min(
+      this.viewport.clientWidth / width,
+      deck.mode === "slide" ? this.viewport.clientHeight / height : 1,
+    );
+    this.page.style.zoom = String(scale);
+    this.page.style.width = width + "px";
+    this.page.style.height = height + "px";
+    this.page.style.overflow = deck.mode === "slide" ? "hidden" : "visible";
+  }
+
+  private show(index: number) {
+    const slides = this.options.deck.slides;
+    const slide = slides[index];
+    if (!slide) return;
+    this.index = index;
+    this.page.style.background = slide.background;
+    this.page.replaceChildren(
+      ...slide.components.map((c) => {
+        const el = componentNode(c, true);
+        if (c.animation?.step) {
+          el.classList.add("pending");
+          el.dataset.step = String(c.animation.step);
+        }
+        el.style.animation = animationValue(c, false);
+        return el;
+      }),
+    );
+    this.viewport.scrollTop = 0;
+    this.root.querySelector(".presenter-counter")!.textContent = `${index + 1} / ${slides.length}`;
+    this.fit();
+  }
+
+  close() {
+    this.resize.disconnect();
+    this.events.abort();
+    this.root.remove();
+    this.options.onClose(this.index);
+  }
 }
