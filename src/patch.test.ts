@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { CallToolResultSchema } from "@modelcontextprotocol/sdk/types.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { boltonGuide } from "../tests/fixtures/bolton.ts";
 import { createServer } from "../server.ts";
 import { applyCanvasPatch, type Layer, type PatchOp } from "./patch.ts";
 import { buttonPreset, defaultComponent, emptyDeck, emptySlide, type Deck } from "./types.ts";
@@ -467,20 +468,6 @@ test("insert_html_block retains safe links, disclosures, tabs, copies and contro
   assert.equal(controls[1]?.checked, true);
   assert.equal(controls[3]?.value, "Notes");
 });
-
-function boltonGuide() {
-  const deck = emptyDeck();
-  deck.width = 1000;
-  layers(deck).push(
-    { ...defaultComponent("container", 0, 0), id: "hero", width: 1000, height: 320, background: "#102252" },
-    { ...defaultComponent("text", 40, 30), id: "headline", width: 450, height: 135, text: "Get more out of\nBolton AI Pro.", html: "Get more out of<br><strong>Bolton AI Pro.</strong>" },
-    { ...buttonPreset(), id: "start", x: 280, y: 220, width: 160, background: "#fa0", fontSize: 18, border: "1px solid white" },
-    { ...defaultComponent("container", 500, 30), id: "card", width: 460, height: 270 },
-    { ...defaultComponent("text", 515, 55), id: "next", width: 330, text: "Before you start" },
-    { ...defaultComponent("text", 515, 150), id: "detail", width: 420, text: "paste it into Bolton AI Pro." },
-  );
-  return deck;
-}
 
 test("Bolton guide: edit one formatted heading and fit a style-matched Visit Bolton button beside the row, not over the card", () => {
   const input = boltonGuide();

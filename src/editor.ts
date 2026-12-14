@@ -112,6 +112,8 @@ export class SlideEditor {
   panX = 48;
   panY = 36;
   status = "Ready";
+  onSelectionChange?: () => void;
+  private lastSelection = "";
   onChange: ((deck: Deck) => void) | null = null;
   /** Presenter mode started / ended; the app shell uses it to ask the host for full screen. */
   onPresentStart: (() => void) | null = null;
@@ -205,7 +207,7 @@ export class SlideEditor {
   constructor(private readonly root: HTMLElement, deck: Deck) {
     this.deck = snapshot(deck);
     prepareDeckFonts(this.deck);
-    ensureFontStyles(this.deck.fontCss);
+    ensureFontStyles(this.deck.fontCss, this.deck.customFontUrls);
     this.committed = snapshot(this.deck);
     this.bind();
     this.fit();
@@ -222,7 +224,7 @@ export class SlideEditor {
     this.finishTextEdit();
     this.deck = snapshot(deck);
     prepareDeckFonts(this.deck);
-    ensureFontStyles(this.deck.fontCss);
+    ensureFontStyles(this.deck.fontCss, this.deck.customFontUrls);
     this.committed = snapshot(this.deck);
     this.slideIndex = Math.max(0, page);
     const visible = new Set(page < 0 ? [] : this.current().components.filter(c => !c.hidden).map(c => c.id));
@@ -289,7 +291,7 @@ export class SlideEditor {
         if (targetDeck.revision !== undefined) flattened.revision = targetDeck.revision;
         this.deck = flattened;
         prepareDeckFonts(this.deck);
-        ensureFontStyles(this.deck.fontCss);
+        ensureFontStyles(this.deck.fontCss, this.deck.customFontUrls);
         this.committed = snapshot(flattened);
         this.history = [];
         this.future = [];
@@ -2828,6 +2830,11 @@ export class SlideEditor {
   }
 
   private renderOverlay() {
+    if (this.onSelectionChange) {
+      const selection = JSON.stringify([this.slideIndex, this.selectedIds]);
+      if (this.lastSelection !== selection) this.onSelectionChange();
+      this.lastSelection = selection;
+    }
     const overlay = this.el("overlay");
     const marquee = overlay.querySelector(".marquee");
     overlay.replaceChildren(...(marquee ? [marquee] : []));
@@ -4813,7 +4820,7 @@ export class SlideEditor {
       this.bindField("prop-font", (value) => {
         this.mutateSelected({ fontFamily: value || undefined }, "Changed font");
         prepareDeckFonts(this.deck);
-        ensureFontStyles(this.deck.fontCss);
+        ensureFontStyles(this.deck.fontCss, this.deck.customFontUrls);
       });
       this.bindField("prop-size-range", (value) => {
         const num = Number(value);

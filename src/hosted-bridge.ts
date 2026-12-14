@@ -1,6 +1,6 @@
 import { sampleDeck } from "./sample.ts";
-import type { Deck } from "./types.ts";
-import { emptyDeck, emptySlide } from "./types.ts";
+import { landmark, layerRole, sectionBands } from "./canvas-outline.ts";
+import { emptyDeck, emptySlide, slideSize, type Deck, type SlideComponent } from "./types.ts";
 
 export type ToolResultLike = {
   isError?: boolean;
@@ -312,4 +312,21 @@ export async function resolveHostedDeckFromToolResult(options: {
   }
 
   return { status: "missing", deckId, deckUrl };
+}
+
+/** Send only current-page landmarks, not an HTML export on every selection. */
+export function liveCanvasContext(deck: Deck, slideIndex: number, selection: string[]) {
+  const slide = deck.slides[slideIndex];
+  const { width, height } = slideSize(deck, slide);
+  const selectedIds = selection.slice(-32);
+  const selected = new Set(selectedIds);
+  const visible = slide.components.filter(c => !c.hidden && c.opacity !== 0 && c.tabPanel?.active !== false);
+  const priority = (c: SlideComponent) => selected.has(c.id) ? 0 :
+    ["heading", "button", "tab", "disclosure", "link", "control"].includes(layerRole(c)) ? 1 : 2;
+  const landmarks = visible.map(c => ({ c, rank: priority(c) }))
+    .sort((a, b) => a.rank - b.rank || a.c.y - b.c.y || a.c.x - b.c.x)
+    .slice(0, 36).map(({ c }) => landmark(c));
+  return { deckId: deck.id, title: deck.title.slice(0, 150), revision: deck.revision ?? 1, source: deck.source,
+    updatedAt: deck.updatedAt, mode: deck.mode ?? "free", slideIndex, pages: deck.slides.length, width, height,
+    selectedIds, sections: sectionBands(slide, height), landmarks, visibleCount: visible.length };
 }

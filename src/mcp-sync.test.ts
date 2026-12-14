@@ -225,7 +225,7 @@ test("deckStore and MCP tools reject path-traversal deckIds and format arrow lay
     });
     assert.ok(!readRes.isError);
     const summary = (readRes.content as Array<{ type: string; text?: string }>)[0]?.text ?? "";
-    assert.match(summary, /\[arrow\] id=arrow-1 name="Flow Arrow" @[0-9(),x ]+: arrow\(120,204 -> 380,204, style=curved, label="gRPC"\)/);
+    assert.match(summary, /\[arrow\] id=arrow-1 name="Flow Arrow" x=100 y=180 w=300 h=48 role=arrow: arrow\(120,204 -> 380,204, style=curved, label="gRPC"\)/);
   });
 });
 

@@ -1,3 +1,4 @@
+import { hasRole } from "./canvas-outline.ts";
 import { stripInlineTags } from "./html.ts";
 import { SLIDE_HEIGHT, SLIDE_WIDTH, type Slide, type SlideComponent } from "./types.ts";
 
@@ -62,19 +63,6 @@ export class TargetError extends Error {
   }
 }
 
-function hasRole(c: SlideComponent, role: string) {
-  switch (role) {
-    case "heading": return c.type === "text" && (/^(heading|title|h[1-6])\b/i.test(c.name) || (c.fontSize ?? 0) >= 28);
-    case "button": return c.interaction?.kind === "button" || /\bbutton\b/i.test(c.name) || !!(c.interaction && c.background);
-    case "link": return !!c.href || c.interaction?.kind === "link" || c.interaction?.kind === "scroll";
-    case "card": return c.type === "container";
-    case "table": return c.groupId?.startsWith("grp-table") || /^Table\b/.test(c.name);
-    case "disclosure": return c.interaction?.kind === "toggle" || !!c.disclosure;
-    case "tab": return c.interaction?.kind === "tab" || !!c.tabPanel;
-    case "control": return c.type === "input" || !!c.controlMeta || !!c.controlDecoration;
-    default: return c.interaction?.kind === role || c.type === role;
-  }
-}
 const comparable = (s: string) => s.trim().replace(/\s+/g, " ").toLowerCase();
 export function resolveSelector(slides: Slide[], selector: ElementSelector, id?: string): SlideComponent {
   if (!id && !Object.values(selector).some(v => v !== undefined)) throw new TargetError("Supply an id or selector.", []);

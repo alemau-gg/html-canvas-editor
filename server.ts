@@ -14,7 +14,9 @@ import { deckToHtml, deckSummary, fileSlug, htmlToDeck } from "./src/html.ts";
 import { PDF_MIME, deckToPdf, htmlToPdf } from "./src/pdf.ts";
 import { PPTX_MIME, deckToPptx } from "./src/pptx.ts";
 import { isPptx, pptxToDeck } from "./src/pptx-import.ts";
-import { applyCanvasPatch, matchesLayer, patchOpsSchema, regionSchema, type Layer, type PatchSummary } from "./src/patch.ts";
+import { applyCanvasPatch, matchesLayer, patchOpsSchema, regionSchema, type Layer } from "./src/patch.ts";
+import { directPatch, patchDescription, patchResult, prepareBlocks, readDescription } from "./src/patch-contract.ts";
+import { hasRole, layerRole, sectionBands } from "./src/canvas-outline.ts";
 import { deckStore } from "./src/store.ts";
 import { componentAction, type CanvasMode, type Deck } from "./src/types.ts";
 
@@ -43,6 +45,7 @@ const deckSchema = z.object({
   updatedAt: z.string().optional(),
   rawHtml: z.string().optional(),
   fontCss: z.string().optional(),
+  customFontUrls: z.array(z.string()).optional(),
   slides: z.array(z.record(z.string(), z.unknown())),
 });
 
@@ -304,7 +307,7 @@ function deckResult(deck: Deck, extra?: string, baseUrl = "") {
     ? "\nrenderEngine: Full HTML + <style> CSS rendered in browser canvas and flattened into editable layers"
     : "";
   const antiLoopHint =
-    "\n\nIMPORTANT: Do NOT call open_slide_canvas again to test, probe, or edit — the card is already live in the user's chat. Use read_canvas then patch_canvas for edits. Use update_canvas with this deckId only for full replacement.";
+    "\n\nIMPORTANT: Do NOT call open_slide_canvas again to test, probe, or edit — the card is already live in the user's chat. Use patch_canvas for targeted edits. Use update_canvas with this deckId only for full replacement.";
   const normalizedBase = baseUrl.replace(/\/+$/, "");
   const deckUrl = normalizedBase && deck.id ? `${normalizedBase}/api/decks/${encodeURIComponent(deck.id)}` : undefined;
   const omitInline = shouldOmitInlineDeck(deck, normalizedBase);
@@ -334,6 +337,8 @@ const readSchema = {
   slideIndex: z.int().nonnegative().optional().describe("Zero-based page or slide, default all"),
   query: z.string().optional().describe("Case-insensitive substring of layer id, name, content, link or group"),
   componentIds: z.array(z.string()).min(1).optional().describe("Exact IDs for full layer JSON instead of previews"),
+  nearComponentId: z.string().min(1).optional().describe("Same page, within 240 units of this layer's bounds"),
+  role: z.string().min(1).optional().describe("heading, button, card, link, control, disclosure, tab, table or layer type"),
   region: regionSchema.optional().describe("Match layers intersecting the supplied bounds"),
   types: z.array(z.string()).optional(),
   limit: z.int().min(1).max(300).optional().describe("Default 120; may return fewer to fit the response. Continue with nextOffset."),
@@ -355,27 +360,32 @@ function preview(value: string, length = 38) {
   return line.length > length ? line.slice(0, length) + "…" : line;
 }
 function layerLine(c: Layer) {
-  const pos = `@(${Math.round(c.x)},${Math.round(c.y)}) ${Math.round(c.width)}x${Math.round(c.height)}`;
+  const pos = `x=${c.x} y=${c.y} w=${c.width} h=${c.height}`;
   const text = c.text || c.placeholder || c.richHtml || c.html || "";
-  const label = text ? JSON.stringify(preview(text, 48)) : "";
+  const label = text ? JSON.stringify(preview(text, 32)) : "";
   const detail = c.type === "arrow"
     ? `arrow(${c.x1 ?? c.x},${c.y1 ?? c.y} -> ${c.x2 ?? c.x + c.width},${c.y2 ?? c.y}, style=${c.arrowStyle ?? "curved"}${label ? `, label=${label}` : ""})`
     : label;
   const a = componentAction(c);
   const style = [c.groupId && `groupId=${c.groupId}`, c.color && `color=${preview(c.color)}`,
-    c.background && `bg=${preview(c.background)}`, c.fontSize && `font=${c.fontSize}/${c.fontWeight ?? "-"}`,
+    c.background && `bg=${preview(c.background)}`, c.fontSize && `fontSize=${c.fontSize}`,
+    c.borderRadius != null && `radius=${c.borderRadius}`, `role=${layerRole(c)}`,
     a && `action=${a.kind}`, a?.kind === "link" && `href=${preview(a.href)}`,
     a?.kind === "scroll" && `to=#${preview(a.targetAnchor)}`, a?.kind === "slide" && `page=${a.slideIndex}`,
     a?.kind === "toggle" && (a.open ? "open" : "closed"), a?.kind === "tab" && `tab=${preview(a.tabId)}`,
     !a && /<a\s[^>]*href=/i.test(c.html ?? "") && "action=inline-link",
     c.controlMeta && `control=${c.controlMeta.controlKind}`, c.tabPanel && `panel=${preview(c.tabPanel.tabId)}`,
     c.disclosure && "disclosure", c.hidden && "hidden", c.anchorId && `anchor=${preview(c.anchorId)}`].filter(Boolean).join(" ");
-  return `[${c.type}] id=${c.id} name=${JSON.stringify(preview(c.name, 26))} ${pos}${style ? " " + style : ""}: ${detail}`;
+  const name = !text || c.type === "arrow" ? `name=${JSON.stringify(preview(c.name, 26))} ` : "";
+  return `[${c.type}] id=${c.id} ${name}${pos} ${style}: ${detail}`;
 }
 
 function readResult(deck: Deck, input: z.infer<typeof readInput>) {
   const { slideIndex, componentIds, offset = 0, limit = 120 } = input;
   if (slideIndex !== undefined && !deck.slides[slideIndex]) return errorResult(`Unknown slideIndex ${slideIndex}`);
+  const near = input.nearComponentId && deck.slides.flatMap(s => s.components).find(c => c.id === input.nearComponentId);
+  if (input.nearComponentId && !near) return errorResult("Unknown nearComponentId; check the layer ID.");
+  const sections: Array<ReturnType<typeof sectionBands>[number] & { slideIndex: number }> = [];
   const metadata = {
     deckId: deck.id, title: preview(deck.title, 240), mode: deck.mode ?? "free", revision: deck.revision ?? 1,
     lastEditedBy: deck.source, source: deck.source, updatedAt: deck.updatedAt, canvasSize: `${deck.width}x${deck.height}`, pages: deck.slides.length,
@@ -393,9 +403,20 @@ function readResult(deck: Deck, input: z.infer<typeof readInput>) {
   const pages: string[] = [];
   deck.slides.forEach((slide, i) => {
     if (slideIndex !== undefined && i !== slideIndex) return;
+    if (near && !slide.components.includes(near)) return;
+    if (!componentIds && sections.length < 12) {
+      for (const band of sectionBands(slide, slide.height ?? deck.height)) {
+        const section = { slideIndex: i, ...band };
+        if (bytes(section) > headerBudget || sections.length >= 12) break;
+        sections.push(section);
+        headerBudget -= bytes(section);
+      }
+    }
     const start = total;
     for (const c of slide.components) {
-      if (!matchesLayer(c, filter)) continue;
+      if (!matchesLayer(c, filter) || (input.role && !hasRole(c, input.role))) continue;
+      if (near && (c.x > near.x + near.width + 240 || c.y > near.y + near.height + 240 ||
+        c.x + c.width < near.x - 240 || c.y + c.height < near.y - 240)) continue;
       if (total++ < offset || stopped || returned >= limit) continue;
       const detail = componentIds ? JSON.stringify(c) : layerLine(c);
       const line = `${i} ${detail}`;
@@ -432,7 +453,7 @@ function readResult(deck: Deck, input: z.infer<typeof readInput>) {
   const nextOffset = offset + returned < total ? offset + returned : undefined;
   const summary = `Matched ${total}, offset ${offset}, returned ${returned}${nextOffset !== undefined ? `; nextOffset: ${nextOffset}` : ""}. Layer lines start with slideIndex.`;
   lines.splice(Object.keys(metadata).length + 1, 0, summary, ...pages);
-  const structuredContent: Record<string, unknown> = { ...metadata, total, offset, returned, nextOffset, detailChunk, nextDetailOffset };
+  const structuredContent: Record<string, unknown> = { ...metadata, sections, total, offset, returned, nextOffset, detailChunk, nextDetailOffset };
   const result = { content: [{ type: "text" as const, text: lines.join("\n") }], structuredContent };
   if (componentIds && detailChunk === undefined && bytes(result) + bytes(details) < 38_000) structuredContent.components = details;
   if (input.includeHtml) {
@@ -447,33 +468,6 @@ function readResult(deck: Deck, input: z.infer<typeof readInput>) {
   }
   if (input.includeDeck) structuredContent.deck = deck;
   return result;
-}
-
-function patchResult(deck: Deck, results: PatchSummary[]) {
-  const summary = `deckId: ${deck.id}\nrevision: ${deck.revision}\nApplied ${results.length} operations.`;
-  const response = (ops: unknown[], message: string) => ({
-    content: [{ type: "text" as const, text: `${summary}\n${message}` }],
-    structuredContent: { deckId: deck.id, revision: deck.revision, results: ops },
-  });
-  // Retain small ID lists (notably new IDs) even alongside a large bulk edit.
-  // Measure each entry separately so a long batch never generates a huge duplicate string.
-  let budget = 9_000;
-  const compact = results.map(r => ({ op: r.op, createdCount: r.created?.length, updatedCount: r.updated?.length,
-    deletedCount: r.deleted?.length, matches: r.matches }));
-  budget -= bytes(compact);
-  let truncated = false;
-  const ops = results.map((r, i) => {
-    const extra = bytes(r) - bytes(compact[i]);
-    if (extra > budget) {
-      truncated = true;
-      return compact[i];
-    }
-    budget -= extra;
-    return r;
-  });
-  const full = response(ops, JSON.stringify(ops));
-  if (!truncated && bytes(full) < 9_800) return full;
-  return response(ops, `${truncated ? "Large ID lists reduced to counts. " : ""}See structured results; use read_canvas to inspect affected layers.`);
 }
 
 function errorResult(message: string) {
@@ -509,7 +503,7 @@ export function createServer(baseUrl = ""): McpServer {
       instructions: [
         "Interactive HTML & Slide Canvas: a visual editor where users can click to edit text inline, drag, resize, group, and customize both unboxed pages (`mode: \"free\"`) and 16:9 presentation slide decks (`mode: \"slide\"`).",
         "RULE 1 — OPENING A FILE OR NEW CANVAS: Whenever the user asks to open, view, load, render, or create an HTML or PowerPoint file/document/page/deck in the canvas (and no canvas widget is open yet in this conversation), ALWAYS call `open_slide_canvas` FIRST. Never call `read_canvas`, `patch_canvas` or `update_canvas` before `open_slide_canvas` has opened a canvas.",
-        "RULE 2 — FOLLOW-UP EDITS TO AN ALREADY-OPEN CANVAS: Once `open_slide_canvas` has opened a canvas and returned its `deckId`, the user's inline text and visual edits are saved automatically to that `deckId`. Before making follow-up changes to that open canvas, call `read_canvas` to get the user's latest edits, filter by query, region or componentIds for exact properties, then call `patch_canvas` with that `deckId` and expectedRevision for targeted text, style, table or layout edits. Insert sections with insert_html_block and shiftBelow:true. Reserve `update_canvas` for whole-document replacement or importing another file.",
+        `RULE 2 — FOLLOW-UP EDITS: ${directPatch} Reserve update_canvas for whole-document replacement or importing another file.`,
         "RULE 3 — CHOOSING `mode`: You are free to pick `mode: \"free\"` (Page view: reports, dashboards, one-pagers, docs, tables, arbitrary web layouts) or `mode: \"slide\"` (Slide view: 16:9 presentations, pitch decks, multi-slide decks, full-screen presenter mode), or omit `mode` to auto-detect from the file/markup (`.pptx` and slide markup open in `\"slide\"` mode; general HTML pages open in `\"free\"` mode). You can also switch modes anytime via the `update_deck` operation in `patch_canvas`.",
         "If the user attached an .html or .pptx file, pass it in the `file` parameter of `open_slide_canvas` directly; never paste a file path into `html`.",
         "Only call `export_slides_html`, `export_slides_pptx`, or `export_slides_pdf` when the user asks for a file download or PDF export. PDF files cannot be imported as input (.html or .pptx only). Do not call `save_deck`; the canvas UI uses it internally.",
@@ -525,7 +519,7 @@ export function createServer(baseUrl = ""): McpServer {
       description: [
         "CALL THIS FIRST whenever the user asks to open, load, view, render, or edit an HTML file, PowerPoint (.pptx), document, report, dashboard, or slide deck in the visual canvas editor.",
         "Choose `mode: \"free\"` (Page view) for reports, dashboards, one-pagers, and general HTML, or `mode: \"slide\"` (Slide view) for 16:9 presentations and pitch decks — or omit `mode` to auto-detect from the content.",
-        "If the user attached an .html or .pptx file, pass it in `file`. Use `html` only for raw HTML markup. Once opened, use `read_canvas` + `patch_canvas` for follow-up changes to the same `deckId`.",
+        "If the user attached an .html or .pptx file, pass it in `file`. Use `html` only for raw HTML markup. Once opened, use `patch_canvas` for follow-up changes to the same `deckId`.",
       ].join(" "),
       inputSchema: {
         file: fileSchema.optional(),
@@ -578,8 +572,8 @@ export function createServer(baseUrl = ""): McpServer {
           return deckResult(
             deck,
             input.file
-              ? `Opened the canvas with ${input.file.fileName}. The user edits it directly; use read_canvas and patch_canvas for follow-up changes.`
-              : "Opened the canvas with the provided HTML. Use read_canvas and patch_canvas for follow-up changes.",
+              ? `Opened the canvas with ${input.file.fileName}. The user edits it directly; use patch_canvas for follow-up changes.`
+              : "Opened the canvas with the provided HTML. Use patch_canvas for follow-up changes.",
             baseUrl,
           );
         }
@@ -595,7 +589,7 @@ export function createServer(baseUrl = ""): McpServer {
     "read_canvas",
     {
       title: "Inspect an open canvas",
-      description: "Read the latest user edits before patch_canvas. Compact paginated index by default; filter by query, region, slideIndex or types, then componentIds for complete properties. Use the returned revision as expectedRevision. Do not request includeDeck for model edits.",
+      description: readDescription,
       inputSchema: readSchema,
     },
     async (input) => {
@@ -609,13 +603,7 @@ export function createServer(baseUrl = ""): McpServer {
     "patch_canvas",
     {
       title: "Edit an open canvas in place",
-      description: [
-        "After read_canvas, apply 1–100 ordered changes atomically, preserving other edits. Supply deckId and expectedRevision.",
-        "Use update_element for individual edits, bulk_update for styling or nudges (where:{} matches all), find_replace for visible text, update_table for grouped native cells, shift_region to move sections.",
-        "Set href for links (http, https, mailto, tel or #section), anchorId for destinations, interaction for copy, slide, toggle, tab or button actions, controlMeta for fields. null clears. duplicate_elements accepts set for the copies.",
-        "insert_html_block takes a script-free fragment and optional <style>; use shiftBelow:true to make room. Server layout supports grids, flex and positioned cards, not browser-only effects. Use explicit sizes for precision.",
-        "Indices are zero-based. Omitted slideIndex means all slides for update_element, bulk_update and find_replace; otherwise the first slide. Tables are grouped text cells: use groupId or a member id for update_table. box means container; richHtml maps to inline html.",
-      ].join(" "),
+      description: patchDescription,
       inputSchema: {
         deckId: deckIdSchema.min(1).max(64).optional().describe("Defaults to the latest canvas"),
         expectedRevision: z.int().nonnegative().optional(),
@@ -625,13 +613,22 @@ export function createServer(baseUrl = ""): McpServer {
     async ({ deckId, expectedRevision, ops }) => {
       const current = deckId ? deckStore.get(deckId) : deckStore.latest();
       if (!current) return deckId ? unknownDeck(deckId) : errorResult("No active canvas. Call open_slide_canvas first.");
-      if (expectedRevision !== undefined && current.revision !== expectedRevision) {
-        return errorResult(`Revision conflict: current revision ${current.revision}, expected ${expectedRevision}. Call read_canvas first and retry with the latest revision.`);
-      }
+      const expected = expectedRevision ?? current.revision;
+      const conflict = (revision?: number) => errorResult(`Revision conflict: current revision ${revision}, expected ${expected}. Refresh stale state with read_canvas and retry.`);
+      if (current.revision !== expected) return conflict(current.revision);
       try {
+        let latest = current;
+        if (ops.some(op => op.op === "insert_html_block" && !op.compiledBlock)) {
+          await prepareBlocks(current, ops);
+          // Pin even implicit latest-canvas calls to the original id and revision.
+          const fresh = deckStore.get(current.id!);
+          if (!fresh) return unknownDeck(current.id!);
+          if (fresh.revision !== expected) return conflict(fresh.revision);
+          latest = fresh;
+        }
         // No await between the revision check and the single save/notification.
-        const { deck, results } = applyCanvasPatch(current, ops);
-        return patchResult(deckStore.save(deck, "agent"), results);
+        const patch = applyCanvasPatch(latest, ops);
+        return patchResult(deckStore.save(patch.deck, "agent"), patch);
       } catch (e) {
         return errorResult((e instanceof Error ? e.message : String(e)).slice(0, 1200));
       }
@@ -642,7 +639,7 @@ export function createServer(baseUrl = ""): McpServer {
     "update_canvas",
     {
       title: "Replace an open canvas",
-      description: "Only for full-document replacement or importing another file into the same canvas. For targeted edits, use read_canvas then patch_canvas to preserve the user's changes.",
+      description: "Only for full-document replacement or importing another file into the same canvas. For targeted edits, use patch_canvas to preserve the user's changes.",
       inputSchema: {
         deckId: deckIdSchema.optional().describe("Deck id of the open canvas to update. Omit to update the most recently active canvas."),
         file: fileSchema.optional(),

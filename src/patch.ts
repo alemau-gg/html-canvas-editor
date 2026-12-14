@@ -135,7 +135,7 @@ const operation = z.discriminatedUnion("op", [
   z.strictObject({ op: z.literal("add_element"), ...page, ...addProps, element: element.optional(), index: index.optional() }),
   z.strictObject({
     op: z.literal("insert_html_block"), ...page, html: str.min(1).optional(), compiledBlock: compiledBlock.optional(),
-    ...position, width: size.optional(), height: size.optional(), xRange, autoShiftBelow: z.boolean().optional(),
+    ...position, width: size.optional(), maxWidth: size.optional(), height: size.optional(), xRange, autoShiftBelow: z.boolean().optional(),
     shiftBelow: z.boolean().optional(), gap: z.number().nonnegative().optional(), groupId,
   }),
   z.strictObject({ op: z.literal("delete_elements"), ...page, ids: ids.optional(), groupId, region }),
@@ -603,9 +603,15 @@ function insertBlock(deck: Deck, slide: Slide, op: Op<"insert_html_block">) {
     if (op.groupId && !c.groupId) c.groupId = op.groupId;
   }
   remapAnchors(slide, layers);
-  const box = normalizeBlockOrigin(layers);
-  box.height = Math.max(box.height, op.height ?? compiled?.height ?? 0);
-  box.width = Math.max(box.width, op.width ?? compiled?.width ?? 0);
+  // Browser output includes painted frames and hidden panels in its origin.
+  // Do not rebase it a second time against just the foreground text.
+  const box = compiled ? bounds(layers) : normalizeBlockOrigin(layers);
+  if (compiled) {
+    box.width = compiled.width;
+    box.height = compiled.height;
+  }
+  box.height = Math.max(box.height, op.height ?? 0);
+  box.width = Math.max(box.width, Math.min(op.width ?? 0, op.maxWidth ?? Infinity));
   const updated = placeLayers(deck, slide, layers, box, op);
   slide.components.push(...layers);
   if (parsed?.fontCss && !deck.fontCss?.includes(parsed.fontCss)) {

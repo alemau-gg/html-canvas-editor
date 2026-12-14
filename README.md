@@ -29,8 +29,8 @@ Designed with approachable, jargon-free controls (no CSS, DOM, or hex/px termino
 ### 3. Bidirectional MCP Sync
 The assistant and user collaborate on the same live deck (`deckId`):
 1. **Open once (`open_slide_canvas`)**: Opens the interactive canvas widget in chat from raw HTML, an attached `.html` or `.pptx` file, or a blank page/slide, returning a `deckId`.
-2. **Read live user edits (`read_canvas`)**: User edits auto-save immediately to the server (`PUT /api/decks/:id` and `ui/update-model-context`). Before making follow-up changes, the assistant calls `read_canvas(deckId)` to inspect the user's latest text and layout changes.
-3. **Push targeted AI updates in place (`update_canvas`)**: The assistant calls `update_canvas(deckId, ...)` to update the existing deck in place. The open canvas widget subscribes to Server-Sent Events (`GET /api/decks/:id/events`) and applies the agent's update live on screen without opening a duplicate widget card.
+2. **Patch directly (`patch_canvas`)**: The editor publishes the active page, revision, selected IDs and landmarks. Send `deckId`, `expectedRevision` and an ordered `ops` array in one call. `read_canvas` is for unlisted targets, complete copy or refreshing stale state.
+3. **Stay in sync**: The editor receives the saved revision via Server-Sent Events (`GET /api/decks/:id/events`). Only new `insert_html_block` fragments need browser layout; the server checks the revision again after compilation. Reserve `update_canvas` for full replacement.
 
 ---
 
@@ -38,7 +38,7 @@ The assistant and user collaborate on the same live deck (`deckId`):
 
 - **Node.js** 20+
 - **pnpm**
-- **Chromium** (optional, required for PDF export; included in the provided `Dockerfile`)
+- **Chromium** (set `CHROMIUM_PATH` for rich block layout, PDF export and browser tests; included in the provided `Dockerfile`)
 
 ---
 
@@ -121,7 +121,8 @@ The server starts on `http://localhost:8788`:
 | Tool | UI | Description |
 |---|---|---|
 | `open_slide_canvas` | Yes (`ui://html-canvas/editor.html`) | **Call first** to open, load, or create an HTML document, report, dashboard, or `.pptx` deck in the visual canvas. Accepts `file` (chat file attachment `.html` or `.pptx`), `html` (raw HTML markup), `deckId`, `title`, and `mode` (`"free"` default for unboxed pages, `"slide"` for 16:9 slides). |
-| `read_canvas` | No | Read the latest state, layer breakdown, and HTML of an already-open canvas (`deckId`), including all inline text and visual edits made by the user in the UI. Always call before `update_canvas`. |
+| `read_canvas` | No | Read the latest state, layer breakdown, and HTML of an already-open canvas (`deckId`), including all inline text and visual edits made by the user in the UI. |
+| `patch_canvas` | No | Apply up to 100 targeted edits atomically and return final bounds, overlaps and replacements. |
 | `update_canvas` | No | Update an already-open canvas (`deckId`) live in place via SSE (`html`, `file`, `title`, or `mode`) without opening a duplicate widget card in chat. |
 | `export_slides_html` | No | Export `deckId` as a self-contained HTML file and return a `resource_link` (`file:///slides/<deckId>.html`) so the MCP host attaches the downloadable `.html` file. |
 | `export_slides_pptx` | No | Export `deckId` as a native, editable `.pptx` PowerPoint file and return a `resource_link` (`file:///slides/<deckId>.pptx`). |

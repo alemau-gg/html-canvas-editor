@@ -4331,10 +4331,10 @@ export function prepareDeckFonts(deck: Deck): void {
  * calls this for whatever deck it shows; the import calls it so measuring
  * and rendering use the same fonts.
  */
-export function ensureFontStyles(fontCss: string | undefined) {
+export function ensureFontStyles(fontCss: string | undefined, customFontUrls: string[] = []) {
   const css = normalizeFontCssOrder(fontCss ?? "") ?? "";
-  if (css) {
-    for (const url of extractImportUrls(css)) {
+  if (css || customFontUrls.length) {
+    for (const url of [...extractImportUrls(css), ...customFontUrls]) {
       if (!url || !isAllowedFontUrl(url)) continue;
       const existing = [...document.head.querySelectorAll<HTMLLinkElement>('link[rel~="stylesheet"]')].some(
         (link) => link.getAttribute("href") === url || link.href === url,

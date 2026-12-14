@@ -3,6 +3,7 @@ import { SlideEditor } from "./editor.ts";
 import { getCustomFontUrls } from "./fonts.ts";
 import {
   createInitialEditorDeck,
+  liveCanvasContext,
   deckIdFromToolResult,
   deckUrlFromToolResult,
   resolveHostedDeckFromToolResult,
@@ -172,59 +173,24 @@ function setStatus(text: string) {
   editor.render();
 }
 
-/**
- * Keep the MCP host's model context informed of the user's latest canvas
- * state so follow-up chat turns know the active `deckId`, `revision`, `mode`,
- * layer breakdown, and HTML even before `read_canvas` is called.
- */
+let selectionTimer: number | undefined;
+if (!standalone) editor.onSelectionChange = () => {
+  window.clearTimeout(selectionTimer);
+  selectionTimer = window.setTimeout(() => {
+    if (!inflight && autosave === undefined) void syncModelContext(editor.deck);
+  }, 120);
+};
+
 async function syncModelContext(deck: Deck) {
   if (standalone || !hostConnected || !deck.id) return;
+  window.clearTimeout(selectionTimer);
   try {
-    const html = editor.exportHtml();
-    const includeFullHtml = html.length <= 30_000;
-    const slideLines = deck.slides.map((slide, sIdx) => {
-      const items = slide.components
-        .slice(0, 25)
-        .map((c) => {
-          let preview: string;
-          if (c.type === "text" || c.type === "input") {
-            preview = JSON.stringify((c.text ?? "").slice(0, 80));
-          } else if (c.type === "arrow") {
-            const x1 = Math.round(c.x1 ?? c.x);
-            const y1 = Math.round(c.y1 ?? c.y + c.height / 2);
-            const x2 = Math.round(c.x2 ?? c.x + c.width);
-            const y2 = Math.round(c.y2 ?? c.y + c.height / 2);
-            const label = c.text ? `, label=${JSON.stringify(c.text.slice(0, 60))}` : "";
-            preview = `arrow(${x1},${y1} -> ${x2},${y2}, style=${c.arrowStyle ?? "straight"}${label})`;
-          } else {
-            preview = c.type;
-          }
-          return `  - [${c.type}] ${c.name} @(${Math.round(c.x)},${Math.round(c.y)}) ${Math.round(c.width)}x${Math.round(c.height)}: ${preview}`;
-        })
-        .join("\n");
-      return `Page ${sIdx + 1}: ${slide.name} (${slide.components.length} layers)\n${items}`;
-    });
-
-    const summaryText = [
-      `Active Canvas State (deckId: ${deck.id})`,
-      `Title: ${deck.title} | Mode: ${deck.mode ?? "free"} | Revision: ${deck.revision ?? 1} | Source: ${deck.source}`,
-      `Use read_canvas(deckId: "${deck.id}") to inspect layers and patch_canvas(deckId: "${deck.id}", expectedRevision: ${deck.revision ?? 1}, ops: [...]) to update this canvas in place without opening a duplicate card.`,
-      ...slideLines,
-      includeFullHtml ? `\nCurrent HTML:\n${html}` : "",
-    ]
-      .filter(Boolean)
-      .join("\n");
-
+    const context = liveCanvasContext(deck, editor.slideIndex, editor.selectedIds);
     await app.updateModelContext({
-      content: [{ type: "text", text: summaryText }],
-      structuredContent: {
-        deckId: deck.id,
-        title: deck.title,
-        mode: deck.mode ?? "free",
-        revision: deck.revision ?? 1,
-        source: deck.source,
-        updatedAt: deck.updatedAt,
-      },
+      content: [{ type: "text", text: `Active canvas: ${JSON.stringify(context)}\n` +
+        "Use patch_canvas directly in one call with deckId, expectedRevision=revision and ops. " +
+        "Use read_canvas only for unlisted targets or full copy. Do not open a duplicate canvas." }],
+      structuredContent: context,
     });
   } catch {
     // Host may not advertise updateModelContext capability; safe to ignore.

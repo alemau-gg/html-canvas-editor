@@ -4,21 +4,15 @@ import { normalizeBlock } from "./block-compiler-entry.ts";
 import { extractImportUrls, getCustomFontUrls, getExtraFontHosts, isAllowedFontUrl } from "./fonts.ts";
 import { decodeHtmlEntities, htmlToDeck } from "./html.ts";
 import { findChromiumExecutable } from "./pdf.ts";
-import { safeHref, type SlideComponent } from "./types.ts";
-
-export interface CompiledHtmlBlock {
-  components: SlideComponent[];
-  width: number;
-  height: number;
-  fontUrls?: string[];
-  compiler: "chromium" | "fallback";
-  warnings?: string[];
-}
+import { safeHref, type CompiledHtmlBlock } from "./types.ts";
+export type { CompiledHtmlBlock } from "./types.ts";
 
 export interface CompileHtmlBlockOptions {
   html: string;
   width?: number;
   maxWidth?: number;
+  pageWidth?: number;
+  pageHeight?: number;
   fontUrls?: string[];
   baseFontFamily?: string;
   timeoutMs?: number;
@@ -58,10 +52,10 @@ async function getBrowser() {
   if (!browser) {
     browser = puppeteer.launch({
       executablePath: findChromiumExecutable(), headless: true, pipe: true,
+      handleSIGTERM: false, handleSIGINT: false,
       args: ["--no-sandbox", "--disable-dev-shm-usage", "--font-render-hinting=none",
         "--disable-background-networking", "--host-resolver-rules=MAP * ~NOTFOUND"],
     });
-    // Puppeteer installs process exit and signal handlers for the child.
     // Keep the pending launch shared even if the first caller times out.
     const pending = browser;
     const reset = () => { if (browser === pending) browser = undefined; };
@@ -122,6 +116,9 @@ async function measure(options: CompileHtmlBlockOptions, hosts: string[], signal
   try {
     signal.throwIfAborted();
     const page = await context.newPage();
+    if (options.pageWidth && options.pageHeight) {
+      await page.setViewport({ width: options.pageWidth, height: options.pageHeight });
+    }
     const warnings = new Set<string>();
     await page.setRequestInterception(true);
     const sources = hosts.filter(h => /^[a-z0-9.-]+$/.test(h)).map(h => `http://${h}:* https://${h}:*`).join(" ");

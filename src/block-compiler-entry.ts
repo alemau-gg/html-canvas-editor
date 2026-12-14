@@ -23,6 +23,8 @@ declare global {
 export function normalizeBlock(components: SlideComponent[]) {
   let left = Infinity, top = Infinity;
   for (const layer of components) {
+    // Native form controls often report inset/outset borders, which have no editor equivalent.
+    if (layer.borderStyle && !["none", "solid", "dashed", "dotted"].includes(layer.borderStyle)) layer.borderStyle = "solid";
     if (![layer.x, layer.y, layer.width, layer.height].every(Number.isFinite)) throw new Error("Invalid dimensions");
     left = Math.min(left, layer.x);
     top = Math.min(top, layer.y);

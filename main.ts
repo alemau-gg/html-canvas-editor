@@ -1,3 +1,4 @@
+import { closeBlockCompiler } from "./src/block-compiler.ts";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import cors from "cors";
 import express from "express";
@@ -338,7 +339,7 @@ async function start() {
 
   const shutdown = (signal: string) => {
     console.log(`Received ${signal}, shutting down…`);
-    void closePdfBrowser().finally(() => {
+    void Promise.allSettled([closePdfBrowser(), closeBlockCompiler()]).finally(() => {
       server.close(() => process.exit(0));
     });
   };
