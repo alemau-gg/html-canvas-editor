@@ -1,12 +1,22 @@
-import { flattenHtmlDocument as flattenHtmlInBrowser } from "./flatten.ts";
+import { flattenHtmlDocument as flattenHtmlInBrowser, rewriteMediaQueries } from "./flatten.ts";
 import { extractImportUrls, isAllowedFontUrl } from "./fonts.ts";
 import type { SlideComponent } from "./types.ts";
+
+export interface InheritedBlockStyle {
+  fontFamily?: string;
+  color?: string;
+  backgroundColor?: string;
+  cssVariables?: Record<string, string>;
+}
 
 interface BlockInput {
   html: string;
   width?: number;
   maxWidth?: number;
   autoWidth?: boolean;
+  pageWidth?: number;
+  pageHeight?: number;
+  inheritedStyle?: InheritedBlockStyle;
   fontUrls?: string[];
   fontHosts?: string[];
   baseFontFamily?: string;
@@ -46,38 +56,97 @@ export function normalizeBlock(components: SlideComponent[]) {
   return { components, width, height };
 }
 
+// Treat inherited tokens as values, never as rules or network-loadable CSS.
+const THEME_FUNCTIONS = new Set(["rgb", "rgba", "hsl", "hsla", "hwb", "lab", "lch", "oklab", "oklch",
+  "color", "color-mix", "calc", "clamp", "min", "max", "var", "linear-gradient", "radial-gradient", "conic-gradient"]);
+
+function themeValue(value: unknown): value is string {
+  if (typeof value !== "string" || value.length > 1024 || /[{};@<>!\\\u0000-\u001f\u007f]|\/\*/u.test(value)) return false;
+  return [...value.matchAll(/([\w-]+)\s*\(/g)].every(([, name]) => THEME_FUNCTIONS.has(name.toLowerCase()));
+}
+
+function pinViewport(css: string, width: number, height: number) {
+  const units: Record<string, number> = { vw: width, vh: height, vmin: Math.min(width, height), vmax: Math.max(width, height) };
+  // Pin once here because the general importer detects document size from CSS,
+  // and a fragment's containing width is independent of its viewport width.
+  return rewriteMediaQueries(css, width, height)
+    .replace(/(\d*\.\d+|\d+)((?:[sdl]?v[wh])|vmin|vmax)\b/gi, (_, n: string, unit: string) => {
+      const key = unit.toLowerCase().replace(/^[sdl]/, "");
+      return `${Number(n) * units[key] / 100}px`;
+    });
+}
+
+// The flattener waits for layout twice. Offscreen Chromium can throttle
+// paint frames and timers, but this pass only needs current layout, not pixels.
+// Flush layout on the next microtask in the dedicated compiler page instead.
+function withLayoutFrames<T>(visit: () => Promise<T>): Promise<T> {
+  const request = window.requestAnimationFrame;
+  let frame = 0;
+  window.requestAnimationFrame = (callback) => {
+    queueMicrotask(() => {
+      document.documentElement.getBoundingClientRect();
+      callback(performance.now());
+    });
+    return ++frame;
+  };
+  return visit().finally(() => { window.requestAnimationFrame = request; });
+}
+
 async function compile(input: BlockInput) {
   window.__EXTRA_FONT_HOSTS__ = input.fontHosts ?? [];
-  const limit = input.maxWidth ?? 1200;
-  const width = Math.min(input.width ?? limit, limit);
+  const limit = Math.max(40, input.maxWidth ?? 1200);
+  const width = Math.max(40, Math.min(input.width ?? limit, limit));
+  const viewportWidth = input.pageWidth ?? width;
+  const viewportHeight = input.pageHeight ?? 1080;
+  const parsed = new DOMParser().parseFromString(input.html, "text/html");
+  parsed.querySelectorAll("style").forEach(el => { el.textContent = pinViewport(el.textContent ?? "", viewportWidth, viewportHeight); });
+  parsed.querySelectorAll("[style]").forEach(el => el.setAttribute("style", pinViewport(el.getAttribute("style")!, viewportWidth, viewportHeight)));
+
   const root = document.createElement("div");
   if (typeof input.baseStyles === "string") root.style.cssText = input.baseStyles;
   else for (const [key, value] of Object.entries(input.baseStyles ?? {})) root.style.setProperty(key, value);
-  if (input.baseFontFamily) root.style.fontFamily = input.baseFontFamily;
-  // Let Chromium shrink-wrap the actual contents (including loaded fonts) in
-  // the same layout pass in which the flattener measures the shadow tree.
+  const theme = input.inheritedStyle;
+  for (const [name, value] of [["font-family", theme?.fontFamily ?? input.baseFontFamily], ["color", theme?.color]]) {
+    if (themeValue(value) && CSS.supports(name!, value)) root.style.setProperty(name!, value);
+  }
+  const themeRoot = document.createElement("div");
+  for (const [name, value] of Object.entries(theme?.cssVariables ?? {})) {
+    if (/^--[a-zA-Z0-9_-]+$/.test(name) && themeValue(value)) themeRoot.style.setProperty(name, value);
+  }
+  // A transparent canvas keeps white wrappers as movable layers on any destination.
+  root.style.background = "linear-gradient(transparent,transparent)";
   root.style.width = input.autoWidth || !input.width ? "fit-content" : `${width}px`;
   root.style.maxWidth = `${width}px`;
-  const fontLinks = (input.fontUrls ?? []).filter(isAllowedFontUrl).map(url => {
-    const link = document.createElement("link");
+  for (const url of (input.fontUrls ?? []).filter(isAllowedFontUrl)) {
+    const link = parsed.createElement("link");
     link.rel = "stylesheet";
     link.href = url;
-    return link.outerHTML;
-  });
-  // Declare the containing width for viewport units and responsive rules too.
-  const style = root.style.cssText.replaceAll("<", "\\3c ");
-  // The page importer normally drops white wrappers against its white slide.
-  // A transparent canvas keeps them as movable layers on any destination.
-  const html = `${fontLinks.join("")}<style>body{width:${width}px;background:linear-gradient(transparent,transparent);${style}}</style>${input.html}`;
-  // about:blank is opaque, so flattenHtmlDocument uses its Shadow DOM path.
-  const deck = await flattenHtmlInBrowser(html);
-  const layers = deck.slides[0]?.components;
-  if (!layers?.length || deck.slides.length !== 1) throw new Error("Expected a single visible block");
-  return {
-    ...normalizeBlock(layers),
-    fontUrls: [...new Set(extractImportUrls(deck.fontCss ?? ""))],
-    warnings: [] as string[],
-  };
+    parsed.head.append(link);
+  }
+  const base = parsed.createElement("style");
+  const escapeStyle = (css: string) => pinViewport(css, viewportWidth, viewportHeight).replaceAll("<", "\\3c ");
+  base.textContent = `:root{${escapeStyle(themeRoot.style.cssText)}}body{${escapeStyle(root.style.cssText)}}`;
+  parsed.head.prepend(base);
+
+  // About:blank uses the flattener's inert Shadow DOM path. A theme background
+  // is a host backdrop, not a component to insert into the destination.
+  const host = document.documentElement;
+  const previous = host.style.backgroundColor;
+  if (themeValue(theme?.backgroundColor) && CSS.supports("background-color", theme.backgroundColor)) {
+    host.style.backgroundColor = theme.backgroundColor;
+  }
+  try {
+    const deck = await withLayoutFrames(() => flattenHtmlInBrowser(parsed.documentElement.outerHTML));
+    const layers = deck.slides[0]?.components;
+    if (!layers?.length || deck.slides.length !== 1) throw new Error("Expected a single visible block");
+    return {
+      ...normalizeBlock(layers),
+      fontUrls: [...new Set(extractImportUrls(deck.fontCss ?? ""))],
+      warnings: [] as string[],
+    };
+  } finally {
+    host.style.backgroundColor = previous;
+  }
 }
 
 if (typeof window !== "undefined") {
