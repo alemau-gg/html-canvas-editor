@@ -1,12 +1,12 @@
 import { compileHtmlBlockWithBrowser, type InheritedBlockStyle } from "./block-compiler.ts";
 import { z } from "zod/v4";
-import { OP_EXAMPLES } from "./model-guides.ts";
+import { OP_EXAMPLES, PROVISIONAL_LAYOUT_GUIDANCE } from "./model-guides.ts";
 import { PatchOperationError, patchOpsSchema, type PatchOp, type PatchResult } from "./patch.ts";
 import { TargetError, hiddenByInteraction, layerText } from "./patch-layout.ts";
 import { extractDesignTokens, landmark } from "./canvas-outline.ts";
 import { slideSize, type Deck, type SlideComponent } from "./types.ts";
 
-export const directPatch = "Always pass deckId. When live context gives deckId, revision and target IDs/bounds, call patch_canvas directly in one call with expectedRevision=revision. Use read_canvas only for missing/off-screen targets, full copy or stale state. If live context says layoutState \"provisional\", wait for \"ready\" or call read_canvas before targeting IDs.";
+export const directPatch = `Always pass deckId. When live context gives deckId, revision and target IDs/bounds, call patch_canvas directly in one call with expectedRevision=revision. Use read_canvas only for missing/off-screen targets, full copy or stale state. ${PROVISIONAL_LAYOUT_GUIDANCE}`;
 export const readDescription = `${directPatch} Inspect a paginated index with exact bounds and section bands, e.g. {"deckId":"…","nearComponentId":"cta","role":"heading"} or {"deckId":"…","region":{"minY":300,"maxY":600}}. Use {"componentIds":["title"]} for full properties. includeDeck is for editor recovery only.`;
 export const patchDescription = [
   directPatch, "Apply 1–100 ordered ops atomically; deckId and expectedRevision are required (expectedRevision is optional only with dryRun:true). Examples of ops:",
@@ -107,6 +107,7 @@ const interactionProps = () => ({
   targetIds: ids("Layer ids"), open: bool(), labelOpen: str(), labelClosed: str(),
 });
 
+const regionProps = { minX: num(), maxX: num(), minY: num(), maxY: num(), x: num(), y: num(), width: num(), height: num() };
 export const PATCH_OP_ITEM_SCHEMA = obj("One operation; send only the fields its op uses. Full recipes: canvas://guide/editing.", {
   op: { type: "string", enum: OP_NAMES },
   slideIndex: int(),
@@ -137,7 +138,7 @@ export const PATCH_OP_ITEM_SCHEMA = obj("One operation; send only the fields its
   expectedMatches: int("Mismatch aborts safely"),
   all: bool(), caseSensitive: bool(), regex: bool(), wholeWord: bool(),
   where: obj("bulk_update filter", { ids: ids("Layer ids"), types: ids("Layer types"), query: str(),
-    groupId: str(), color: str(), background: str(), fontFamily: str(), minFontSize: num(), maxFontSize: num() }),
+    groupId: str(), color: str(), background: str(), fontFamily: str(), minFontSize: num(), maxFontSize: num(), region: obj("", regionProps) }),
   alignment: str(undefined, { enum: ["left", "center", "right", "top", "middle", "bottom"] }),
   axis: str(undefined, { enum: ["horizontal", "vertical"] }),
   gap: num(),
@@ -147,8 +148,7 @@ export const PATCH_OP_ITEM_SCHEMA = obj("One operation; send only the fields its
   below: str("insert_section: id to insert after"), above: str("insert_section: id to insert before"),
   yStart: num(), yEnd: num(), newGroupId: str(),
   fromY: num(), toY: num(), xRange: list({ type: "number" }, "[minX, maxX]"), excludeIds: ids("Layers to keep in place"),
-  region: obj("x,y,width,height or minX,maxX,minY,maxY",
-    { minX: num(), maxX: num(), minY: num(), maxY: num(), x: num(), y: num(), width: num(), height: num() }),
+  region: obj("x,y,width,height or minX,maxX,minY,maxY", regionProps),
   shiftBelow: bool(), autoShiftBelow: bool(), maxWidth: num(), includeGroup: bool(),
   reflowMode: str(undefined, { enum: ["auto", "full_width", "column"] }),
   order: list({ type: "integer", minimum: 0 }, "Every page index once"),
@@ -225,6 +225,22 @@ const asInt = (v: unknown) => {
   return typeof n === "number" && Number.isInteger(n) && n >= 0 ? n : undefined;
 };
 
+function normalizeRegion(value: unknown, to: "rectangle" | "bounds"): unknown {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+  const { x, y, width, height, minX, maxX, minY, maxY } = value as Record<string, unknown>;
+  // Convert only a complete alternate shape; leave partial, mixed or invalid input
+  // to the strict validator so an invalid filter cannot broaden an edit.
+  if (Object.keys(value).length !== 4) return value;
+  const finite = (n: unknown): n is number => typeof n === "number" && Number.isFinite(n);
+  if (to === "rectangle" && finite(minX) && finite(maxX) && finite(minY) && finite(maxY)) {
+    return { x: minX, y: minY, width: maxX - minX, height: maxY - minY };
+  }
+  if (to === "bounds" && finite(x) && finite(y) && finite(width) && finite(height) && width > 0 && height > 0) {
+    return { minX: x, maxX: x + width, minY: y, maxY: y + height };
+  }
+  return value;
+}
+
 function normalizeOp(raw: unknown, index: number, notes: string[], defaultSlide?: number): unknown {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return raw;
   const op: Record<string, unknown> = { ...(raw as Record<string, unknown>) };
@@ -252,6 +268,11 @@ function normalizeOp(raw: unknown, index: number, notes: string[], defaultSlide?
       notes.push(`ops[${index}].${alias} → ${canonical}`);
       break;
     }
+  }
+  if (op.op === "find_replace" && op.region !== undefined) op.region = normalizeRegion(op.region, "rectangle");
+  if (op.op === "delete_elements" && op.region !== undefined) op.region = normalizeRegion(op.region, "bounds");
+  if (op.where && typeof op.where === "object" && !Array.isArray(op.where) && "region" in op.where) {
+    op.where = { ...op.where, region: normalizeRegion(op.where.region, "bounds") };
   }
   if (typeof op.slideIndex === "string") op.slideIndex = asInt(op.slideIndex) ?? op.slideIndex;
   if (defaultSlide !== undefined && op.slideIndex === undefined && fields.has("slideIndex") && op.op !== "delete_slide") {

@@ -16,7 +16,7 @@ import { PDF_MIME, deckToPdf, htmlToPdf } from "./src/pdf.ts";
 import { PPTX_MIME, deckToPptx } from "./src/pptx.ts";
 import { isPptx, pptxToDeck } from "./src/pptx-import.ts";
 import { applyCanvasPatch, matchesLayer, regionSchema, type Layer } from "./src/patch.ts";
-import { SERVER_INSTRUCTIONS } from "./src/model-guides.ts";
+import { PROVISIONAL_LAYOUT_GUIDANCE, SERVER_INSTRUCTIONS } from "./src/model-guides.ts";
 import { registerModelProtocol, toolHints } from "./src/model-protocol.ts";
 import {
   failure, inputFailure, missingRevision, needsCompilation, normalizePatchInput, parseOperations, patchDescription, patchFailure,
@@ -403,15 +403,20 @@ function layerLine(c: Layer) {
 function readResult(deck: Deck, input: z.infer<typeof readInput>) {
   const { slideIndex, componentIds, offset = 0, limit = 120 } = input;
   if (slideIndex !== undefined && !deck.slides[slideIndex]) return errorResult(`Unknown slideIndex ${slideIndex}`);
-  const near = input.nearComponentId && deck.slides.flatMap(s => s.components).find(c => c.id === input.nearComponentId);
-  if (input.nearComponentId && !near) return errorResult("Unknown nearComponentId; check the layer ID.");
+  const layoutState = deck.layoutState ?? "ready";
+  const hideUnmeasured = layoutState === "provisional" && !input.includeDeck;
+  const near = !hideUnmeasured && input.nearComponentId && deck.slides.flatMap(s => s.components).find(c => c.id === input.nearComponentId);
+  if (!hideUnmeasured && input.nearComponentId && !near) return errorResult("Unknown nearComponentId; check the layer ID.");
   const sections: Array<ReturnType<typeof sectionBands>[number] & { slideIndex: number }> = [];
   const metadata = {
     deckId: deck.id, title: preview(deck.title, 240), mode: deck.mode ?? "free", revision: deck.revision ?? 1,
-    lastEditedBy: deck.source, source: deck.source, updatedAt: deck.updatedAt, canvasSize: `${deck.width}x${deck.height}`, pages: deck.slides.length,
+    layoutState, lastEditedBy: deck.source, source: deck.source, updatedAt: deck.updatedAt, canvasSize: `${deck.width}x${deck.height}`, pages: deck.slides.length,
   };
   const lines = Object.entries(metadata).map(([k, v]) => `${k}: ${v}`);
-  lines.push(`nextAction: Pass deckId="${deck.id}" and expectedRevision=${metadata.revision} to patch_canvas. Use componentIds for precise properties.`);
+  const nextAction = layoutState === "provisional"
+    ? PROVISIONAL_LAYOUT_GUIDANCE
+    : `Pass deckId="${deck.id}" and expectedRevision=${metadata.revision} to patch_canvas. Use componentIds for precise properties.`;
+  lines.push(`nextAction: ${nextAction}`);
   // Budget serialized JSON (including escaping and UTF-8), not JS string length.
   let remaining = componentIds ? 32_000 : 18_000;
   let nextDetailOffset: number | undefined;
@@ -424,7 +429,7 @@ function readResult(deck: Deck, input: z.infer<typeof readInput>) {
   deck.slides.forEach((slide, i) => {
     if (slideIndex !== undefined && i !== slideIndex) return;
     if (near && !slide.components.includes(near)) return;
-    if (!componentIds && sections.length < 12) {
+    if (!hideUnmeasured && !componentIds && sections.length < 12) {
       for (const band of sectionBands(slide, slide.height ?? deck.height)) {
         const section = { slideIndex: i, ...band };
         if (bytes(section) > headerBudget || sections.length >= 12) break;
@@ -433,7 +438,8 @@ function readResult(deck: Deck, input: z.infer<typeof readInput>) {
       }
     }
     const start = total;
-    for (const c of slide.components) {
+    const components = hideUnmeasured ? [] : slide.components;
+    for (const c of components) {
       if (!matchesLayer(c, filter) || (input.role && !hasRole(c, input.role))) continue;
       if (near && (c.x > near.x + near.width + 240 || c.y > near.y + near.height + 240 ||
         c.x + c.width < near.x - 240 || c.y + c.height < near.y - 240)) continue;
@@ -461,7 +467,7 @@ function readResult(deck: Deck, input: z.infer<typeof readInput>) {
       if (componentIds) details.push(c);
       returned++;
     }
-    const page = `slideIndex ${i}: ${preview(slide.name)} (${slide.width ?? deck.width}x${slide.height ?? deck.height}, bg=${preview(slide.background)}, ${slide.components.length} layers, ${total - start} matched)`;
+    const page = `slideIndex ${i}: ${preview(slide.name)} (${slide.width ?? deck.width}x${slide.height ?? deck.height}, bg=${preview(slide.background)}, ${components.length} layers, ${total - start} matched)`;
     if (headerBudget >= bytes(page)) {
       pages.push(page);
       headerBudget -= bytes(page);
@@ -471,9 +477,10 @@ function readResult(deck: Deck, input: z.infer<typeof readInput>) {
     }
   });
   const nextOffset = offset + returned < total ? offset + returned : undefined;
-  const summary = `Matched ${total}, offset ${offset}, returned ${returned}${nextOffset !== undefined ? `; nextOffset: ${nextOffset}` : ""}. Layer lines start with slideIndex.`;
+  const summary = hideUnmeasured ? "Browser Shadow DOM flattening is still completing; layer IDs and sections are withheld." : `Matched ${total}, offset ${offset}, returned ${returned}${nextOffset !== undefined ? `; nextOffset: ${nextOffset}` : ""}. Layer lines start with slideIndex.`;
   lines.splice(Object.keys(metadata).length + 1, 0, summary, ...pages);
-  const structuredContent: Record<string, unknown> = { ...metadata, sections, total, offset, returned, nextOffset, detailChunk, nextDetailOffset };
+  const structuredContent: Record<string, unknown> = { ...metadata, nextAction, sections, total, offset, returned, nextOffset, detailChunk, nextDetailOffset };
+  if (hideUnmeasured) structuredContent.layers = [];
   if (!componentIds) {
     const outline = buildCanvasOutline(deck, { slideIndex: slideIndex ?? 0, limit: 4 });
     structuredContent.outline = { slideIndex: outline.slideIndex, layoutState: outline.layoutState,
@@ -481,7 +488,10 @@ function readResult(deck: Deck, input: z.infer<typeof readInput>) {
   }
   const result = { content: [{ type: "text" as const, text: lines.join("\n") }], structuredContent };
   if (componentIds && detailChunk === undefined && bytes(result) + bytes(details) < 38_000) structuredContent.components = details;
-  if (input.includeHtml) {
+  if (input.includeHtml && hideUnmeasured) {
+    // The exported deck embeds generated layer IDs; do not expose them before measurement.
+    result.content[0].text += "\nExported HTML is available once the layout is ready.";
+  } else if (input.includeHtml) {
     const html = deckToHtml(deck);
     const room = Math.max(0, 39_000 - bytes(result));
     if (bytes(html) <= room) structuredContent.html = html;

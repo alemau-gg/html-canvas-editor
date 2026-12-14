@@ -62,6 +62,9 @@ test("bidirectional MCP workflow: open_slide_canvas -> user edit -> read_canvas 
     try {
       // 2. User edits text and moves an element directly in the visual canvas
       const current = structuredClone(deckStore.get(deckId)!);
+      // Simulate the visual editor saving measured layers rather than the raw import.
+      delete current.rawHtml;
+      current.layoutState = "ready";
       const headline = current.slides[0]!.components.find((c) => c.type === "text");
       assert.ok(headline);
       headline.text = "Revenue grew 42% YoY (User Edited)";
@@ -204,6 +207,8 @@ test("deckStore and MCP tools reject path-traversal deckIds and format arrow lay
     });
     const deckId = (opened.structuredContent as { deckId: string }).deckId;
     const current = structuredClone(deckStore.get(deckId)!);
+    delete current.rawHtml;
+    current.layoutState = "ready";
     current.slides[0]!.components.push({
       id: "arrow-1",
       type: "arrow",
@@ -285,7 +290,7 @@ test("open_slide_canvas and update_canvas auto-detect mode when omitted and resp
 });
 
 
-test("open_slide_canvas and read_canvas preserve <style>, :root vars, position:absolute, grid cards, and emit anti-loop guidance", async () => {
+test("open_slide_canvas and read_canvas preserve <style>, :root vars, position:absolute, grid cards, and emit anti-loop guidance without exposing provisional IDs", async () => {
   await withMcpClient(async (client) => {
     const styledHtml = `
       <!DOCTYPE html>
@@ -340,9 +345,8 @@ test("open_slide_canvas and read_canvas preserve <style>, :root vars, position:a
     });
     assert.ok(!readRes.isError);
     const readText = (readRes.content as Array<{ type: string; text?: string }>)[0]?.text ?? "";
-    assert.match(readText, /nextAction: Pass deckId="/);
-    assert.match(readText, /\[container\].*bg=#1e293b/);
-    assert.match(readText, /"Live Sync"/);
+    assert.match(readText, /nextAction: .*wait for live context layoutState: "ready"/);
+    assert.doesNotMatch(readText, /\[container\]|"Live Sync"/);
   });
 });
 

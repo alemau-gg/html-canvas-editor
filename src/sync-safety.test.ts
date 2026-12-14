@@ -300,8 +300,23 @@ test("layoutState is derived by the store: provisional for raw HTML until a flat
   assert.equal(before.pages[0]!.layoutState, "provisional");
   assert.deepEqual(before.pages[0]!.sections, []);
   assert.deepEqual(before.pages[0]!.landmarks, []);
-  const read = await call("read_canvas", { deckId: id });
-  assert.equal((read.structuredContent as { outline: { layoutState: string } }).outline.layoutState, "provisional");
+  const parserIds = created.slides.flatMap(slide => slide.components.map(c => c.id));
+  assert.ok(parserIds.length > 0, "fixture contains server-parser IDs to suppress");
+  for (const filters of [{}, { componentIds: parserIds }, { nearComponentId: parserIds[0], includeHtml: true }]) {
+    const read = await call("read_canvas", { deckId: id, ...filters });
+    assert.ok(!read.isError);
+    assert.equal(read.structuredContent?.layoutState, "provisional");
+    assert.equal(read.structuredContent?.returned, 0);
+    assert.deepEqual(read.structuredContent?.sections, []);
+    assert.deepEqual(read.structuredContent?.layers, []);
+    if ("componentIds" in filters) assert.deepEqual(read.structuredContent?.components, []);
+    const text = JSON.stringify(read);
+    for (const parserId of parserIds) assert.ok(!text.includes(parserId));
+    const header = (read.content[0] as { text: string }).text;
+    assert.match(header, /layoutState: provisional/);
+    assert.match(header, /wait for live context layoutState: "ready"/);
+    assert.doesNotMatch(header, /patch_canvas/);
+  }
 
   // The browser flattens and saves measured layers without the raw import.
   const { rawHtml: _drop, ...flattened } = deckStore.get(id)!;
@@ -311,6 +326,9 @@ test("layoutState is derived by the store: provisional for raw HTML until a flat
   assert.equal(after.layoutState, "ready");
   assert.equal(after.pages[0]!.layoutState, "ready");
   assert.ok(after.pages[0]!.landmarks.length > 0);
+  const detail = await call("read_canvas", { deckId: id, componentIds: parserIds });
+  assert.equal(detail.structuredContent?.layoutState, "ready");
+  assert.equal(detail.structuredContent?.returned, parserIds.length);
 
   // A user save may honestly claim "provisional"; an assistant save never can.
   deckStore.save(id, { ...deckStore.get(id)!, layoutState: "provisional" }, { source: "user", expectedRevision: 2 });
@@ -485,6 +503,37 @@ test("Chromium E2E: an edit made while a save is in flight survives the conflict
   assert.equal(componentText(id, "comp-b"), "Assistant B");
   const shown = await tab.frame.$eval('#slide [data-id="comp-a"]', (el) => el.textContent ?? "");
   assert.match(shown, /Second edit while saving/);
+});
+
+test("Chromium E2E: a queued save uses the revision acknowledged by the previous save", browserOnly, async (t) => {
+  const { id } = deckStore.create(twoPageDeck(), "user");
+  const base = await listen(t, appWithHost());
+  const sentRevisions: Array<number | undefined> = [];
+  let firstSent!: () => void;
+  const first = new Promise<void>(resolve => { firstSent = resolve; });
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  t.after(() => release());
+  const tab = await openTab(t, base, id!, {
+    onPut: async req => {
+      sentRevisions.push(JSON.parse(req.postData()!).expectedRevision);
+      if (sentRevisions.length === 1) {
+        firstSent();
+        await gate;
+      }
+    },
+  });
+  await tab.page.waitForFunction('window.context?.revision === 1');
+  const clickSave = () => tab.frame.$eval("#save-btn", el => (el as HTMLButtonElement).click());
+  await clickSave();
+  await first;
+  await typeInto(tab.page, tab.frame, "comp-a", "Queued edit");
+  await clickSave();
+  assert.deepEqual(sentRevisions, [1]);
+  release();
+  await tab.page.waitForFunction('window.context?.revision >= 3');
+  assert.deepEqual(sentRevisions.slice(0, 2), [1, 2]);
+  assert.equal(componentText(id!, "comp-a"), "Queued edit");
 });
 
 test("Chromium E2E: editing the same field in two places keeps the newer version, says so plainly, and Undo restores the user's", browserOnly, async (t) => {

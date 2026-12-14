@@ -11,7 +11,7 @@ import { boltonGuide } from "../tests/fixtures/bolton.ts";
 import { closeBlockCompiler } from "./block-compiler.ts";
 import { fitResult, resultBytes, RESULT_BUDGET_BYTES } from "./mcp-budget.ts";
 import { applyCanvasPatch, patchOpsSchema, type PatchOp } from "./patch.ts";
-import { inheritedStyleFor, patchResult, prepareBlocks, UNPUBLISHED_OP_FIELDS } from "./patch-contract.ts";
+import { inheritedStyleFor, normalizePatchInput, patchResult, prepareBlocks, UNPUBLISHED_OP_FIELDS } from "./patch-contract.ts";
 import { OP_EXAMPLES } from "./model-guides.ts";
 import { findChromiumExecutable } from "./pdf.ts";
 import { deckStore } from "./store.ts";
@@ -40,6 +40,23 @@ async function connect(t: TestContext) {
 }
 const sc = (result: { structuredContent?: Record<string, unknown> }) => result.structuredContent as Record<string, any>;
 const bolton = () => deckStore.create(boltonGuide(), "user");
+
+test("patch normalizes both region shapes for replacement, deletion and bulk selectors", () => {
+  const rect = { x: -5, y: 30, width: 25, height: 40 };
+  const bounds = { minX: -5, maxX: 20, minY: 30, maxY: 70 };
+  const find = { op: "find_replace", find: "old", replace: "new" };
+  const remove = { op: "delete_elements" };
+  const bulk = { op: "bulk_update", set: { color: "red" } };
+  const normalized = normalizePatchInput({ ops: [
+    { ...find, region: bounds }, { ...remove, region: rect }, { ...bulk, where: { region: rect } },
+    { ...find, region: rect }, { ...remove, region: { minY: 30 } },
+  ] });
+  assert.ok("request" in normalized);
+  assert.deepEqual(patchOpsSchema.parse(normalized.request.ops), [
+    { ...find, region: rect }, { ...remove, region: bounds }, { ...bulk, where: { region: bounds } },
+    { ...find, region: rect }, { ...remove, region: { minY: 30 } },
+  ]);
+});
 
 // ── Step 2: compact discovery schema ─────────────────────────────────────────
 /** Minimal validator for the portable JSON Schema subset the published schema uses. */
@@ -85,6 +102,9 @@ test("published patch_canvas schema is strictly closed, typed and in sync with t
   for (const key of ["place", "selector", "set", "style", "where", "region", "replaceText", "interaction"]) {
     assert.equal(item.properties[key].additionalProperties, false, key);
     assert.ok(Object.keys(item.properties[key].properties).length > 1, key);
+  }
+  for (const region of [{ x: 5, y: 10, width: 15, height: 20 }, { minX: 5, maxX: 20, minY: 10, maxY: 30 }]) {
+    assert.deepEqual(validate(item, { op: "bulk_update", where: { region }, set: { color: "red" } }, "$"), []);
   }
   // Every field the server accepts is published, or deliberately listed as unpublished.
   const options = (patchOpsSchema.element as unknown as { options: Array<{ shape: Record<string, unknown> }> }).options;

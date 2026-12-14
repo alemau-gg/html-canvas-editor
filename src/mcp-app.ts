@@ -454,6 +454,7 @@ function watchDeck(deck: Deck) {
             source?: string;
             deck?: Deck;
           };
+          if (payload.clientId && payload.clientId === clientId) return;
           if (payload.deckId && payload.deckId !== activeStreamId) return;
           const rev = payload.revision ?? 0;
           const isNewer =
@@ -521,11 +522,11 @@ async function loadStandalone() {
 }
 
 /** What we send over the wire: the raw import is only needed until flattened. */
-function deckForSave(sourceDeck?: Deck): Deck {
-  const { rawHtml: _rawHtml, ...deck } = sourceDeck ?? editor.getDeck();
+function deckForSave(): Deck {
+  const { rawHtml: _rawHtml, ...deck } = editor.getDeck();
   // Say honestly whether the layers on screen are measured yet; the server decides
   // what the assistant is told about this canvas from it.
-  const unmeasured = sourceDeck ? needsFlatten(sourceDeck) : editor.isFlattening;
+  const unmeasured = editor.isFlattening;
   return { ...deck, layoutState: unmeasured ? "provisional" : "ready" } as Deck;
 }
 
@@ -534,75 +535,63 @@ function markSaved(sent: Deck) {
   dirtyComponentIds = diffDirtyComponentIds(sent, editor.deck);
 }
 
-/**
- * Write the deck straight to our server (no host in between) with optimistic
- * revision locking (`expectedRevision` + `If-Match`).
- *
- * Saves are serialised: one request in flight, the newest deck queued behind
- * it. A stuck request is abandoned after 45 s so the UI never sits on "Saving…" forever.
- */
-let inflight: Promise<Deck> | null = null;
-let queued: { deck: Deck; expectedRevision?: number } | null = null;
+/** Serialize whole saves (including MCP fallback and conflict retries) across both transports. */
+let inflight: Promise<void> | null = null;
 
-function putDeck(deck: Deck, expectedRevision?: number): Promise<Deck> {
-  if (inflight) {
-    queued = { deck, expectedRevision };
-    return inflight.then(() => {
-      const next = queued;
-      queued = null;
-      return next ? putDeck(next.deck, next.expectedRevision) : deck;
-    });
-  }
-  const effectiveExpected = expectedRevision ?? (lastSyncedRevision > 0 ? lastSyncedRevision : undefined);
-  inflight = (async () => {
-    try {
-      const headers: Record<string, string> = { "content-type": "application/json", "x-client-id": clientId };
-      if (effectiveExpected !== undefined) {
-        headers["if-match"] = `"${effectiveExpected}"`;
-      }
-      const payload =
-        effectiveExpected !== undefined ? { ...deck, expectedRevision: effectiveExpected } : deck;
-      const response = await fetch(`${serverBase}/api/decks/${encodeURIComponent(deck.id!)}`, {
-        method: "PUT",
-        headers,
-        body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(45_000),
-      });
-      if (response.status === 409) {
-        const body = (await response.json().catch(() => null)) as
-          | { currentRevision?: number; deck?: Deck }
-          | null;
-        if (body?.deck && typeof body.currentRevision === "number") {
-          throw new HttpRevisionConflictError(body.currentRevision, body.deck);
-        }
-        throw new Error("Could not save changes — please try again");
-      }
-      if (!response.ok) {
-        const body = (await response.json().catch(() => null)) as { error?: string; currentRevision?: number } | null;
-        if (body?.error === "revision_required" && typeof body.currentRevision === "number") {
-          // We never learned this page's version: fetch the latest and merge instead of overwriting.
-          const latest = await fetchDeckById(deck.id!);
-          if (latest) throw new HttpRevisionConflictError(body.currentRevision, latest);
-        }
-        throw new Error(body?.error ?? `Save failed (${response.status})`);
-      }
-      const saved = (await response.json()) as Deck;
-      recordDeckVersion(saved);
-      editor.deck.revision = saved.revision;
-      return saved;
-    } finally {
-      inflight = null;
-      if (queued?.deck === deck) queued = null;
-      if (!queued && pendingRemoteDeck) {
-        const nextRemote = pendingRemoteDeck;
-        pendingRemoteDeck = null;
-        if (nextRemote.id === activeStreamId && (nextRemote.revision ?? 1) > lastSyncedRevision) {
-          applyRemoteDeck(nextRemote);
-        }
-      }
+function queueSave(run: () => Promise<void>): Promise<void> {
+  const job = (inflight ?? Promise.resolve()).catch(() => {}).then(run).finally(() => {
+    if (inflight !== job) return;
+    inflight = null;
+    const remote = pendingRemoteDeck;
+    pendingRemoteDeck = null;
+    if (remote && remote.id === activeStreamId && (remote.revision ?? 1) > lastSyncedRevision) {
+      applyRemoteDeck(remote);
     }
-  })();
-  return inflight;
+  });
+  inflight = job;
+  return job;
+}
+
+function latestExpectedRevision(): number | undefined {
+  return lastSyncedRevision > 0 ? lastSyncedRevision : undefined;
+}
+
+/** Write directly via HTTP with optimistic locking; abandon a stuck request after 45 seconds. */
+async function putDeck(deck: Deck, expectedRevision = latestExpectedRevision()): Promise<Deck> {
+  const headers: Record<string, string> = { "content-type": "application/json", "x-client-id": clientId };
+  if (expectedRevision !== undefined) {
+    headers["if-match"] = `"${expectedRevision}"`;
+  }
+  const payload =
+    expectedRevision !== undefined ? { ...deck, expectedRevision } : deck;
+  const response = await fetch(`${serverBase}/api/decks/${encodeURIComponent(deck.id!)}`, {
+    method: "PUT",
+    headers,
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(45_000),
+  });
+  if (response.status === 409) {
+    const body = (await response.json().catch(() => null)) as
+      | { currentRevision?: number; deck?: Deck }
+      | null;
+    if (body?.deck && typeof body.currentRevision === "number") {
+      throw new HttpRevisionConflictError(body.currentRevision, body.deck);
+    }
+    throw new Error("Could not save changes — please try again");
+  }
+  if (!response.ok) {
+    const body = (await response.json().catch(() => null)) as { error?: string; currentRevision?: number } | null;
+    if (body?.error === "revision_required" && typeof body.currentRevision === "number") {
+      // We never learned this page's version: fetch the latest and merge instead of overwriting.
+      const latest = await fetchDeckById(deck.id!);
+      if (latest) throw new HttpRevisionConflictError(body.currentRevision, latest);
+    }
+    throw new Error(body?.error ?? `Save failed (${response.status})`);
+  }
+  const saved = (await response.json()) as Deck;
+  recordDeckVersion(saved);
+  editor.deck.revision = saved.revision;
+  return saved;
 }
 
 const MAX_CONFLICT_RETRIES = 3;
@@ -632,7 +621,7 @@ async function resolveConflictAndRetry(
     }
 
     dirtyComponentIds = new Set(merged.preservedLocalIds);
-    const toSave = deckForSave(merged.deck);
+    const toSave = deckForSave();
     try {
       const retried = await retrySave(toSave, conflict.currentRevision);
       if (retried) {
@@ -652,7 +641,11 @@ async function resolveConflictAndRetry(
   }
 }
 
-async function saveStandalone() {
+function saveStandalone() {
+  return queueSave(saveStandaloneNow);
+}
+
+async function saveStandaloneNow() {
   const deck = deckForSave();
   if (!deck.id) {
     const created = await createStandaloneDeck({});
@@ -660,10 +653,9 @@ async function saveStandalone() {
     editor.adoptId(created.id!);
     recordDeckVersion(created);
   }
-  const expectedRevision = lastSyncedRevision > 0 ? lastSyncedRevision : undefined;
   let saved: Deck;
   try {
-    saved = await putDeck(deck, expectedRevision);
+    saved = await putDeck(deck);
     markSaved(deck);
   } catch (error) {
     if (error instanceof HttpRevisionConflictError) {
@@ -686,9 +678,12 @@ async function saveStandalone() {
  * 3-way merges the user's dirty components onto the server's latest deck and retries
  * once—never clobbering assistant edits or losing user edits.
  */
-async function saveHosted(overrideDeck?: Deck) {
-  const deck = deckForSave(overrideDeck);
-  const expectedRevision = lastSyncedRevision > 0 ? lastSyncedRevision : undefined;
+function saveHosted() {
+  return queueSave(saveHostedNow);
+}
+
+async function saveHostedNow() {
+  const deck = deckForSave();
 
   const runSave = (targetDeck: Deck, rev?: number) =>
     saveHostedDeck({
@@ -697,7 +692,7 @@ async function saveHosted(overrideDeck?: Deck) {
       serverBase,
       hostConnected,
       putDeck,
-      callSaveTool: (d, expected) =>
+      callSaveTool: (d, expected = latestExpectedRevision()) =>
         app.callServerTool({
           name: "save_deck",
           arguments:
@@ -710,7 +705,7 @@ async function saveHosted(overrideDeck?: Deck) {
   let effectiveId: string | undefined;
 
   try {
-    const { deck: saved, deckId: savedId, revision: savedRevision } = await runSave(deck, expectedRevision);
+    const { deck: saved, deckId: savedId, revision: savedRevision } = await runSave(deck);
     effectiveId = saved?.id ?? savedId;
     if (effectiveId) {
       effectiveDeck = saved ?? {
@@ -1199,7 +1194,7 @@ function scheduleFlattenRetry() {
   flattenRetryTimer = window.setTimeout(() => {
     flattenRetryTimer = undefined;
     if (needsFlatten(editor.deck) || editor.isFlattening) return;
-    void saveHosted(editor.getDeck())
+    void saveHosted()
       .then(() => {
         flattenRetryAttempt = 0;
       })
@@ -1213,7 +1208,7 @@ editor.onFlattenComplete = (flattened) => {
   autosave = undefined;
   window.clearTimeout(flattenRetryTimer);
   flattenRetryAttempt = 0;
-  const run = standalone ? saveStandalone() : saveHosted(flattened);
+  const run = standalone ? saveStandalone() : saveHosted();
   void run
     .then(() => {
       if (standalone) layoutState = "ready";

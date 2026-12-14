@@ -39,7 +39,7 @@ const pill = `<a href="https://www.bolton.com/" style="display:inline-flex;align
   viewBox="0 0 16 16"><path d="M1 8h14m-6 -6 6 6 -6 6" stroke="currentColor" fill="none"/></svg></a>`;
 
 test("Chromium shrink-wraps the CTA around its text and linked SVG", browserOnly, async () => {
-  const { components, width, height } = await compile(pill);
+  const { components, width, height } = await compile(pill, { timeoutMs: 8000 });
   const frame = components.find(c => c.type === "container")!;
   const icon = components.find(c => c.type === "image")!;
   assert.equal(frame.borderRadius, 100);

@@ -1,8 +1,10 @@
 import { FONT_OPTIONS } from "./fonts.ts";
 import type { PatchOp } from "./patch.ts";
 
+export const PROVISIONAL_LAYOUT_GUIDANCE = 'If layoutState is "provisional", wait for live context layoutState: "ready" before targeting layer IDs (or use update_canvas for full-document replacement).';
+
 export const SERVER_INSTRUCTIONS = `Start a new canvas with open_slide_canvas: mode "free" for pages, reports and dashboards; mode "slide" only for 16:9 decks. Never resend full HTML for incremental edits.
-Always pass an explicit deckId, and expectedRevision=revision on every change; there is no latest-canvas fallback. A provisional layoutState means the page is still being measured, so hold off on IDs until it turns ready.
+Always pass an explicit deckId, and expectedRevision=revision on every change; there is no latest-canvas fallback. A provisional layoutState means the browser is still measuring; only use layer IDs after it publishes ready context.
 Batch related edits into one patch_canvas call. Prefer place (right_of, left_of, below, above, inside_top, inside_bottom) over guessed coordinates; matchStyleFrom a local peer. Keep <br>/<strong> with preserveFormatting: true. Scope find_replace by componentIds, groupId, region or expectedMatches.
 Use insert_html_block with place for cards, SVGs, tables or widgets (<a href>, #anchor, <details>, data-tab-group, <input>) and insert_section or replace_section for full-width bands. Never emit <script> or inline JS handlers.
 Rehearse big restructures with dryRun: true; preview: true also returns an image. Check elements, overlaps, placements and warnings; resolve collisions. Look at renders with snapshot_canvas; roll back with undo_canvas.
@@ -64,7 +66,7 @@ ${fence("jsonl", OP_EXAMPLES.map(op => JSON.stringify(op)).join("\n"))}
 - Undo: undo_canvas {"deckId":"…","expectedRevision":7} restores revision 6 as new revision 8 (targetRevision picks another); the editor updates live.
 
 ## Recovery
-Always send deckId and expectedRevision; missing_deck_id, unknown_deck and missing_expected_revision errors name the field to add. If live context reports layoutState "provisional", wait for "ready" or read_canvas first: provisional IDs can change once the browser finishes measuring. An error rolls back the whole batch. On revision_conflict reconcile the latest target before resending with currentRevision as expectedRevision. On TargetError choose a candidate by label and bounds; replace the mistaken ID, or narrow the selector. For a count mismatch use matches to scope componentIds; only use all:true if every occurrence is intended, removing stale count limits. For invalid input adapt the returned example.
+Always send deckId and expectedRevision; missing_deck_id, unknown_deck and missing_expected_revision errors name the field to add. ${PROVISIONAL_LAYOUT_GUIDANCE} An error rolls back the whole batch. On revision_conflict reconcile the latest target before resending with currentRevision as expectedRevision. On TargetError choose a candidate by label and bounds; replace the mistaken ID, or narrow the selector. For a count mismatch use matches to scope componentIds; only use all:true if every occurrence is intended, removing stale count limits. For invalid input adapt the returned example.
 After success check elements and overlaps. A warning is not a rollback: move the offending element to suggestedPosition or another clear slot using the returned revision. Never repeat a successful insertion.`;
 
 export const WIDGETS = {
