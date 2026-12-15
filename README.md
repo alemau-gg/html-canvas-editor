@@ -89,10 +89,15 @@ The server starts on `http://localhost:8788`:
 | `PORT` | No | Port to listen on (default: `8788`) |
 | `PUBLIC_URL` | No | Public base URL injected into the app HTML for download links and live SSE streams when running behind a reverse proxy (defaults to `X-Forwarded-Proto` / `X-Forwarded-Host` or the request host) |
 | `MCP_AUTH_TOKEN` | No | Optional Bearer token; when set, `/mcp` requires `Authorization: Bearer <MCP_AUTH_TOKEN>` |
+| `DOCUMENT_RETENTION` | No | How long canvases are kept after the last saved change (default: `7d`, range: `1m`–`365d`). Set a whole number followed by `m`, `h`, or `d`, for example `15m`, `24h`, or `30d`. |
 | `DATA_DIR` | No | Directory for persisted deck JSON snapshots (default: `./data`; set to `memory`, `none`, or `off` for in-memory only; `DECK_DATA_DIR` is also accepted as an alias) |
 | `CHROMIUM_PATH` | No | Path to a Chromium/Chrome executable used for headless PDF export (auto-detected from common system paths if omitted) |
 | `CUSTOM_FONT_URLS` | No | Comma-separated stylesheet URLs (e.g. Adobe Fonts/Typekit, Fontshare, or corporate CDN CSS URLs) automatically loaded in the editor, preserved in exported HTML/PDFs, and added to the MCP App CSP `resourceDomains` |
 | `EXTRA_FONT_HOSTS` | No | Comma-separated additional hostnames permitted by the font sanitizer and MCP App CSP `resourceDomains` when importing HTML documents with external webfonts |
+
+Opening a canvas, checking for updates, previewing a change, and saving without changes do not restart its retention period. Creating a canvas, saving a change, or restoring an earlier version does. If an open canvas is no longer available, choose **Save as a new canvas** to keep your current edits. Download links last for up to 15 minutes or your canvas retention period, whichever is shorter.
+
+Restart the app after changing `DOCUMENT_RETENTION`. A shorter setting also applies to previously saved canvases on disk. Invalid values stop startup so you can correct the setting. Use `DATA_DIR=memory` if canvases should not survive a restart.
 
 ---
 
@@ -101,9 +106,9 @@ The server starts on `http://localhost:8788`:
 | Endpoint | Method | Description |
 |---|---|---|
 | `/mcp` | `GET`, `POST`, `DELETE` | Streamable HTTP MCP endpoint |
-| `/health` | `GET` | Health check (`ok`) |
+| `/health` | `GET` | Health check and configured canvas/download retention |
 | `/` or `/canvas` | `GET` | Standalone visual editor (`?deck=<id>` reloads a specific deck) |
-| `/api/decks` | `POST` | Create a deck from HTML, PPTX (`pptxBase64`), sample, or blank |
+| `/api/decks` | `POST` | Create a deck from HTML, PPTX (`pptxBase64`), sample, blank, or the editor’s current `deck` |
 | `/api/decks/:id` | `GET`, `PUT` | Read or save a deck by ID |
 | `/api/decks/:id/events` | `GET` | Server-Sent Events (SSE) stream for live bidirectional sync on `deckId` |
 | `/api/snapshots` | `POST` | Create a short-lived download snapshot from the editor |
